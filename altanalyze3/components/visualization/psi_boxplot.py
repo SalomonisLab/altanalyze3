@@ -12,6 +12,8 @@ import math
 from pathlib import Path
 import textwrap
 
+FIGURE5_FONT_SETTINGS = {"font.family": "Arial", "pdf.fonttype": 42}
+
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -24,6 +26,10 @@ def add_arguments(parser):
     parser.add_argument('--counts-sha256', help='Require the exact source table hash')
     parser.add_argument('--psi-sha256', help='Require the exact native PSI table hash')
     parser.add_argument('--event-uid', help='Literal event identity required with --psi-table')
+    parser.add_argument('--value-scale', choices=['psi', 'cpm', 'count', 'log2count', 'log2cpm'], default='psi',
+                        help='psi (default): values within [0, 1]. cpm, count, log2count (log2(count + 1)) or log2cpm (log2(CPM + 1)): finite non-negative values (count: whole numbers); '
+                             'the y axis then only requires 0 <= y-min < y-max. Applies to --psi-table input.')
+    parser.add_argument('--value-column', default='PSI', help='Value column of --psi-table (default PSI)')
     parser.add_argument('--donor-roster', required=True, help='JSON mapping each condition to its complete donor list')
     parser.add_argument('--inclusion-isoforms', nargs='+')
     parser.add_argument('--exclusion-isoforms', nargs='+')
@@ -52,6 +58,10 @@ def add_arguments(parser):
     parser.add_argument('--caption-wrap', type=int, default=116, help='Characters per caption line')
     parser.add_argument('--annotation-fontsize', type=float, default=12, help='Statistical annotation font size')
     parser.add_argument('--ylabel-pad', type=float, default=4, help='Y-axis title padding in points')
+    parser.add_argument('--font-scale', type=float, default=1.0, help='Multiply every font size except --annotation-fontsize (default 1)')
+    parser.add_argument('--title-italic', action='store_true', help='Draw the figure title in italics (gene names)')
+    parser.add_argument('--no-figure-caption', action='store_true',
+                        help='Leave the caption off the PDF; it is still recorded in the manifest')
     parser.add_argument('--out', required=True, help='New PDF; existing outputs are never overwritten')
 
 
@@ -98,8 +108,14 @@ def donor_psi_records(path, roster, cohorts, inclusion, exclusion,
     return records
 
 
-def native_psi_records(path, roster, cohorts, event_uid, identity_column='donor', biological_donor_column=None):
-    """Consume literal native PSI; missing values and every roster role are retained."""
+def native_psi_records(path, roster, cohorts, event_uid, identity_column='donor', biological_donor_column=None,
+                       value_scale='psi', value_column='PSI'):
+    """Consume literal native PSI; missing values and every roster role are retained.
+
+    value_scale 'cpm', 'count', 'log2count' (log2(count + 1)) or 'log2cpm' (log2(CPM + 1)) accepts finite non-negative values (count: whole numbers) from value_column;
+    'psi' keeps the [0, 1] requirement. Records keep the value under the key 'PSI'."""
+    if value_scale not in ('psi', 'cpm', 'count', 'log2count', 'log2cpm'):
+        raise ValueError('value_scale must be psi, cpm, count, log2count or log2cpm')
     if len(cohorts) != len(set(cohorts)) or set(cohorts) != set(roster):
         raise ValueError('Condition order must cover the complete independent donor roster exactly')
     if any(not donors or len(donors) != len(set(donors)) for donors in roster.values()):
@@ -108,16 +124,19 @@ def native_psi_records(path, roster, cohorts, event_uid, identity_column='donor'
     records = {}
     with Path(path).open() as handle:
         reader = csv.DictReader(handle, delimiter='\t')
-        required = {'cohort',identity_column,'event_uid','PSI'} | ({biological_donor_column} if biological_donor_column else set())
+        required = {'cohort',identity_column,'event_uid',value_column} | ({biological_donor_column} if biological_donor_column else set())
         if not required <= set(reader.fieldnames or []):
             raise ValueError('Native PSI table lacks required identity/value columns')
         for row in reader:
             key = row['cohort'],row[identity_column]
             if key in records: raise ValueError('Duplicate native PSI donor role: '+str(key))
             if row['event_uid'] != event_uid: raise ValueError('Native PSI event identity mismatch')
-            value = float(row['PSI']) if row['PSI'].strip().lower() not in ('','na','nan') else None
-            if value is not None and (not math.isfinite(value) or not 0 <= value <= 1):
-                raise ValueError('PSI must be missing or finite within [0,1]')
+            value = float(row[value_column]) if row[value_column].strip().lower() not in ('','na','nan') else None
+            if value_scale == 'psi':
+                if value is not None and (not math.isfinite(value) or not 0 <= value <= 1):
+                    raise ValueError('PSI must be missing or finite within [0,1]')
+            elif value is not None and (not math.isfinite(value) or value < 0 or (value_scale == 'count' and value != int(value))):
+                raise ValueError(value_scale+' values must be missing or finite non-negative'+(' whole numbers' if value_scale == 'count' else ''))
             records[key] = dict(condition=key[0], donor=key[1], event_uid=event_uid, PSI=value,
                                 status='NATIVE_EVENT_PSI' if value is not None else 'NATIVE_PSI_UNDEFINED_RETAINED')
             if biological_donor_column:
@@ -128,16 +147,23 @@ def native_psi_records(path, roster, cohorts, event_uid, identity_column='donor'
     return [records[c,d] for c in cohorts for d in roster[c]]
 
 
-def draw_psi_axes(ax, args, roster, records, data, stats, marker_table):
-    """Shared native box/point/statistic drawing for single and composite figures."""
+def draw_psi_axes(ax, args, roster, records, data, stats, marker_table, *,
+                  summary='box', show_counts=True):
+    """Draw native cohort distributions or mean bars using the same donor and axis styling."""
     import numpy as np
     labels = args.labels or args.cohort_order
     positions = list(range(1, len(data)+1))
-    ax.boxplot([v if v else [np.nan] for v in data], positions=positions, widths=.5,
-               patch_artist=True, whis=1.5, showfliers=False,
-               boxprops={'facecolor': '#eeeeee', 'edgecolor': 'black'},
-               medianprops={'color': 'black', 'linewidth': 1.4},
-               whiskerprops={'color': 'black'}, capprops={'color': 'black'})
+    if summary == 'mean':
+        ax.bar(positions, [np.mean(v) if len(v) else np.nan for v in data], width=.5,
+               facecolor='#eeeeee', edgecolor='black', linewidth=1.2, zorder=2)
+    elif summary == 'box':
+        ax.boxplot([v if v else [np.nan] for v in data], positions=positions, widths=.5,
+                   patch_artist=True, whis=1.5, showfliers=False,
+                   boxprops={'facecolor': '#eeeeee', 'edgecolor': 'black'},
+                   medianprops={'color': 'black', 'linewidth': 1.4},
+                   whiskerprops={'color': 'black'}, capprops={'color': 'black'})
+    else:
+        raise ValueError('summary must be box or mean')
     for j, (c, v) in enumerate(zip(args.cohort_order, data), 1):
         point_x = np.full(len(v), j)+np.linspace(-.065, .065, len(v))
         if marker_table:
@@ -148,8 +174,9 @@ def draw_psi_axes(ax, args, roster, records, data, stats, marker_table):
                            s=42, facecolor='black', edgecolor='black', zorder=4, clip_on=False)
         else:
             ax.scatter(point_x, v, s=42, facecolor='black', edgecolor='black', zorder=4)
-        ax.text(j, 1.018, 'n = '+str(len(v))+'/'+str(len(roster[c])), ha='center',
-                transform=ax.get_xaxis_transform(), fontsize=10)
+        if show_counts:
+            ax.text(j, 1.018, 'n = '+str(len(v))+'/'+str(len(roster[c])), ha='center',
+                    transform=ax.get_xaxis_transform(), fontsize=10*getattr(args, 'font_scale', 1.0))
         if args.show_clipped_points:
             below = sum(x < args.y_min for x in v); above = sum(x > args.y_max for x in v)
             for count, y, marker in [(below,args.y_min,'v'),(above,args.y_max,'^')]:
@@ -158,7 +185,7 @@ def draw_psi_axes(ax, args, roster, records, data, stats, marker_table):
                                marker=marker,s=28,facecolor='white',edgecolor='black',clip_on=False,zorder=6)
             if below:
                 ax.text(j,.03,str(below)+' below '+str(args.y_min),transform=ax.get_xaxis_transform(),
-                        fontsize=8,ha='center')
+                        fontsize=8*getattr(args, 'font_scale', 1.0),ha='center')
     ax.set_xlim(.5, len(data)+.5)
     for row in stats:
         j = args.cohort_order.index(row['comparison'])+1
@@ -170,7 +197,12 @@ def draw_psi_axes(ax, args, roster, records, data, stats, marker_table):
     ax.set_ylim(args.y_min, args.y_max)
     # Matplotlib expands the view to include requested ticks. A fixed tick
     # at 1 silently defeated --y-max < 1 even though the manifest kept it.
-    ax.set_yticks(np.linspace(args.y_min, min(1., args.y_max), 6))
+    if getattr(args, 'value_scale', 'psi') == 'psi':
+        ax.set_yticks(np.linspace(args.y_min, min(1., args.y_max), 6))
+    else:
+        from matplotlib.ticker import MaxNLocator
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=args.value_scale == 'count'))
+    ax.ticklabel_format(axis='y', style='plain', useOffset=False)   # small PSI ranges (~1e-5) otherwise draw a '1e-5' offset over the n labels
     ax.set_xticks(positions, [s.replace('\\n', '\n') for s in labels])
     ax.set_ylabel(args.ylabel.replace('\\n', '\n'), labelpad=args.ylabel_pad)
     ax.grid(axis='y', color='#dddddd', linewidth=.5)
@@ -187,8 +219,13 @@ def run(args, *, panel_ax=None):
     if args.annotation_pairs and not args.annotations_table:
         raise ValueError('Explicit annotation pairs require an existing statistics table')
     # Axis headroom is for annotations; native_psi_records still requires PSI in [0, 1].
-    if not (0 <= args.y_min < args.y_max and args.y_max <= 1.2):
-        raise ValueError('Require 0 <= y-min < y-max <= 1.2')
+    if getattr(args, 'value_scale', 'psi') == 'psi':
+        if not (0 <= args.y_min < args.y_max and args.y_max <= 1.2):
+            raise ValueError('Require 0 <= y-min < y-max <= 1.2')
+    elif not 0 <= args.y_min < args.y_max:
+        raise ValueError('Require 0 <= y-min < y-max')
+    if getattr(args, 'value_scale', 'psi') != 'psi' and not args.psi_table:
+        raise ValueError('--value-scale cpm or count requires --psi-table')
     if args.width <= 0 or args.height <= 0:
         raise ValueError('Figure dimensions must be positive')
     roster = json.loads(Path(args.donor_roster).read_text())
@@ -200,7 +237,8 @@ def run(args, *, panel_ax=None):
         if not args.event_uid or args.inclusion_isoforms or args.exclusion_isoforms:
             raise ValueError('Native PSI input requires --event-uid and no isoform count roles')
         records = native_psi_records(args.psi_table, roster, args.cohort_order, args.event_uid,
-                                     args.donor_column, args.stat_donor_column)
+                                     args.donor_column, args.stat_donor_column,
+                                     getattr(args, 'value_scale', 'psi'), getattr(args, 'value_column', 'PSI'))
     else:
         records = donor_psi_records(args.counts, roster, args.cohort_order,
                                    args.inclusion_isoforms, args.exclusion_isoforms,
@@ -341,19 +379,23 @@ def run(args, *, panel_ax=None):
                     marker_legend=marker_legend, y_limits=[args.y_min,args.y_max],
                     caption=caption, all_defined_points_in_view=all(
                         r['PSI'] is None or args.y_min <= r['PSI'] <= args.y_max for r in records))
-    with plt.rc_context({'font.family': 'Arial', 'font.size': 11, 'pdf.fonttype': 42}):
+    fs = args.font_scale; show_caption = not args.no_figure_caption
+    with plt.rc_context({**FIGURE5_FONT_SETTINGS, 'font.size': 11*fs}):
         fig, ax = plt.subplots(figsize=(args.width, args.height))
-        fig.subplots_adjust(left=.12, right=.98, bottom=.36 if marker_table else .32, top=.87)
+        fig.subplots_adjust(left=.12 if args.width >= 6 else .22, right=.98,
+                            bottom=(.36 if marker_table else .32) if show_caption else (.27 if marker_table else .16),
+                            top=(.84 if '\n' in args.title else .87) - .2*(fs-1))
         draw_psi_axes(ax, args, roster, records, data, stats, marker_table)
-        fig.suptitle(args.title, fontsize=14, y=.97)
+        fig.suptitle(args.title, fontsize=14*fs, y=.97, **({'fontstyle': 'italic'} if args.title_italic else {}))
         if marker_table:
             from matplotlib.lines import Line2D
             handles = [Line2D([], [], marker=marker, linestyle='none', color='black',
                               markersize=5, label=label) for label, marker in marker_legend.items()]
-            fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(.55, .29),
-                       ncol=len(handles), frameon=False, fontsize=8)
-        fig.text(.055, .015, textwrap.fill(caption, width=args.caption_wrap), fontsize=8.1,
-                 ha='left', va='bottom', linespacing=1.25)
+            fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(.55, .29 if show_caption else .115),
+                       ncol=len(handles) if args.width >= 6 else min(len(handles), 2), frameon=False, fontsize=8*fs)
+        if show_caption:
+            fig.text(.055, .015, textwrap.fill(caption, width=args.caption_wrap), fontsize=8.1*fs,
+                     ha='left', va='bottom', linespacing=1.25)
         out.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out)
         plt.close(fig)
@@ -369,7 +411,8 @@ def run(args, *, panel_ax=None):
             with outputs[4].open('w') as handle:
                 writer=csv.DictWriter(handle,fieldnames=list(statistical_units[0]),delimiter='\t',lineterminator='\n')
                 writer.writeheader();writer.writerows(statistical_units)
-    manifest = dict(status='COMPLETE_DONOR_PSI_PLOT', records=records,
+    manifest = dict(status='COMPLETE_DONOR_PSI_PLOT', records=records, value_scale=getattr(args, 'value_scale', 'psi'),
+                    value_column=getattr(args, 'value_column', 'PSI'),
                     inclusion_isoforms=args.inclusion_isoforms, exclusion_isoforms=args.exclusion_isoforms,
                     donor_roster=roster, cohort_order=args.cohort_order, y_limits=[args.y_min, args.y_max],
                     counts_sha256=None if args.psi_table else source_hash,

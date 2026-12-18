@@ -102,6 +102,7 @@ def add_arguments(parser, include_loglevel=True):
                         help="protein-impact-plots: compact figure width in inches (default 12); increase for narrow exon labels")
     parser.add_argument("--isv-structure-index", help="protein-exon-map: existing registered ISV final_structures.db")
     parser.add_argument("--gene-model-index", help="protein-exon-map: existing ISV gene_model.db for AltAnalyze exon IDs")
+    parser.add_argument("--label-unannotated-coding", action="store_true", help="protein-exon-map: label a coding block that the AltAnalyze exon/intron regions of its gene(s) do not fully cover as <covering IDs>/unannotated instead of leaving it unresolved (plots then draw it); off by default")
     parser.add_argument("--coding-exon-map", help="completed protein-exon-map directory; plots read it, protein-exon-map reuses it without rescanning GFF/CDS")
     parser.add_argument("--feature-type", action="append", default=None,
                         help="protein-impact-plots: annotation type to display (repeatable); default functional domains, motifs and regions")

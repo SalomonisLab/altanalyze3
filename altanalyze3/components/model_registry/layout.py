@@ -1,6 +1,7 @@
 """Readable modality/version directories backed by immutable artifact identities."""
 import json
 import re
+import os
 from pathlib import Path
 
 LABEL_FIELDS = ("model_modality", "model_version", "model_variant", "model_display_id", "registry_path")
@@ -35,11 +36,16 @@ def apply_labels(catalog, labels):
     return catalog
 
 
-def write_layout(catalog, repository):
+def write_layout(catalog, repository, *, components=None):
     repository = Path(repository)
     grouped = {}
     current = []
     for record in catalog["models"]:
+        if record['status'] == 'observed-default':
+            current.append({key: record[key] for key in LABEL_FIELDS + ("model_version_id",)
+                            + tuple(k for k in ('model_object_class','RNA_input_scale','trained_at') if k in record)})
+        if components is not None and record.get('component') not in components:
+            continue
         path = repository / record["registry_path"]
         path.parent.mkdir(parents=True, exist_ok=True)
         # Historical metadata/IDs stay in catalog snapshots; this card includes current annotations.
@@ -48,7 +54,14 @@ def write_layout(catalog, repository):
         for role, artifact in record["artifacts"].items():
             if artifact.get("url"):
                 urls.append(f"- [{role}: {artifact['filename']}]({artifact['url']})")
+            if artifact.get('repository_path'):
+                relative = Path(os.path.relpath(repository / artifact['repository_path'], path.parent)).as_posix()
+                urls.append(f"- [Stored {role}: {artifact['filename']}]({relative}); SHA-256 `{artifact['sha256']}`")
         text = f"# {record['model_display_id']}\n\nStatus: {record['status']}.\n\n"
+        if record.get('model_object_class'):
+            text += (f"Object class: **{record['model_object_class']}**.\n\n"
+                     f"RNA input: **{record['RNA_input_scale']}**.\n\n"
+                     f"Use: {record['intended_use']}.\n\n")
         if record.get("declared_method"):
             text += "Recorded method, training scope and authorization are in [model.json](model.json).\n\n"
         if urls:
@@ -56,8 +69,6 @@ def write_layout(catalog, repository):
         text += "Immutable hashes and inference-code versions: [model.json](model.json).\n"
         (path.parent / "README.md").write_text(text)
         grouped.setdefault(record["model_modality"], []).append(record)
-        if record["status"] == "observed-default":
-            current.append({key: record[key] for key in LABEL_FIELDS + ("model_version_id",)})
     for modality, models in grouped.items():
         base = repository / "models" / modality
         lines = [f"# {modality}", "", "| Version | Variant | Status | Model |",
@@ -74,6 +85,8 @@ def write_layout(catalog, repository):
             version_dir = base / version
             links = [f"- [{record['model_variant']}]({record['model_variant']}/README.md): {record['status']}"
                      for record in sorted(version_models, key=lambda r: r["model_variant"])]
-            (version_dir / "README.md").write_text(f"# {modality} {version}\n\n" + "\n".join(links)
-                    + f"\n\n[Download model artifacts](https://github.com/SalomonisLab/scalable-models/releases/tag/{modality}-{version}).\n")
+            has_downloads = any(a.get('url') for record in version_models for a in record['artifacts'].values())
+            release_link = (f"\n\n[Download published model artifacts](https://github.com/SalomonisLab/scalable-models/releases/tag/{modality}-{version}).\n"
+                            if has_downloads else "\n\nStored artifacts and local deployment status are listed in the model cards. No online release is asserted.\n")
+            (version_dir / "README.md").write_text(f"# {modality} {version}\n\n" + "\n".join(links) + release_link)
     (repository / "models" / "current.json").write_text(json.dumps({"models": current}, indent=2, sort_keys=True) + "\n")

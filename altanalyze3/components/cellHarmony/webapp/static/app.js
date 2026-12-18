@@ -183,7 +183,7 @@ let svg2PdfLoaderPromise = null;
 let cytoscapeSvgLoaderPromise = null;
 const BASE_VISUALIZATION_MODES = [
   { value: "cluster", label: "UMAP cell types" },
-  { value: "relative", label: "UMAP broad" },
+  { value: "relative", label: "UMAP mapped-cell density" },
   { value: "frequency", label: "Cell frequency" },
   { value: "expression_umap", label: "UMAP" },
   { value: "violin", label: "Violin" },
@@ -6564,6 +6564,7 @@ async function loadVisualizationPanel(panelKey) {
         params.set("coords", "X_umap_supervised");
       }
       params.set("compact", "true");
+      if (mode === "relative") params.set("density", "true");
       const suffix = params.toString() ? `?${params.toString()}` : "";
       const data = await explorePayloadCache.fetch(apiPath(`/jobs/${jobId}/umap${suffix}`));
       if (!isCurrent()) return;
@@ -6721,6 +6722,15 @@ function renderVisualizationMessage(panelKey, message, title = "Visualization un
  * whenever they are not the cellHarmony defaults, and says why the reference
  * atlas is missing, which otherwise reads as a drawing fault. */
 function setUmapPanelSummary(panelKey, umapData) {
+  if (umapData?.density) {
+    const mapped = Number(umapData.density.n_cells || 0).toLocaleString();
+    const reference = (umapData.reference?.length || 0).toLocaleString();
+    const missing = Number(umapData.n_dropped_no_coordinate || 0);
+    setPanelSummary(panelKey, `${mapped} mapped cells | ${reference} reference atlas cells (grey) | Darker red indicates greater local mapped-cell density.`
+      + (missing ? ` ${missing.toLocaleString()} selected cells have no coordinates in this embedding.` : "")
+      + (umapData.reference_hidden ? " Reference atlas hidden for this coordinate pair." : ""));
+    return;
+  }
   const parts = [];
   const filters = getDisplayFilterSummary(panelKey);
   if (filters) parts.push(`Display only: ${filters}`);
@@ -6886,26 +6896,49 @@ function renderPanelUmap(panelKey, umapData, mode, dotScale, targetId = "") {
     return;
   }
   if (mode === "relative") {
+    const density = umapData.density || {};
+    const colors = density.colors || ["#fee5d9", "#fcae91", "#fb6a4a", "#cb181d", "#67000d"];
+    // Draw dense cells last, without changing the supplied coordinates or the
+    // cached point order used by other views and sample filters.
+    const points = [...umapData.query].sort((a, b) => (a.density_percent || 0) - (b.density_percent || 0));
     traces.push({
       x: umapData.reference.map((p) => p.x),
       y: umapData.reference.map((p) => p.y),
       text: umapData.reference.map((p) => `${p.barcode}<br>${p.population}`),
       mode: "markers",
       type: "scattergl",
-      marker: { color: "#94a3b8", size: 2 * dotScale },
-      name: "Reference",
+      marker: { color: "#dedede", size: Math.max(.6, dotScale), opacity: .45 },
+      name: "Reference atlas", showlegend: false,
+      hovertemplate: "%{text}<extra>Reference atlas</extra>",
     });
     traces.push({
-      x: umapData.query.map((p) => p.x),
-      y: umapData.query.map((p) => p.y),
-      text: umapData.query.map((p) => `${p.barcode}<br>${p.population}`),
+      x: points.map((p) => p.x),
+      y: points.map((p) => p.y),
+      text: points.map((p) => `${p.barcode}<br>${p.population}`),
+      customdata: points.map((p) => Number(p.density_percent || 0)),
       mode: "markers",
       type: "scattergl",
-      marker: { color: "#f97316", size: 2 * dotScale },
-      name: "Query",
+      marker: { color: points.map((p) => Number(p.density_percent || 0)), size: 2 * dotScale,
+        colorscale: colors.map((color, index) => [index / (colors.length - 1), color]),
+        cmin: 0, cmax: Math.max(Number(density.color_max || 0), 1e-12),
+        showscale: points.length > 0,
+        colorbar: {title: {text: "Local density (%)"}, thickness: 12, len: .65}},
+      name: "Mapped cells", showlegend: false,
+      hovertemplate: "%{text}<br>Local density=%{customdata:.4g}%<extra>Mapped cells</extra>",
     });
-    layout.legend = { orientation: "h" };
     Object.assign(layout, buildParentUmapAxes(umapData, [...umapData.reference,...umapData.query]));
+    layout.xaxis.visible = false;
+    layout.yaxis.visible = false;
+    layout.yaxis.scaleanchor = "x";
+    layout.yaxis.scaleratio = 1;
+    layout.xaxis.constrain = "domain";
+    layout.yaxis.constrain = "domain";
+    layout.annotations = [];
+    layout.showlegend = false;
+    layout.margin = { t: 12, l: 8, r: 80, b: 12 };
+    if (!targetId) {
+      setUmapPanelSummary(panelKey, umapData);
+    }
     Plotly.newPlot(plotTarget, traces, layout);
     return;
   }

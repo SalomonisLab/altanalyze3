@@ -282,3 +282,52 @@ def test_explicit_within_lineage_annotation_pairs_preserve_all_groups(tmp_path):
     pairs.write_text(json.dumps([['Awt','Amut']]))
     with pytest.raises(ValueError,match='every displayed group'):
         main(argv[:-1]+[str(tmp_path/'bad.pdf'),'--annotation-pairs',str(pairs)])
+
+
+def test_cpm_and_count_scales_accept_values_above_one_and_psi_stays_bounded(tmp_path):
+    event='A:E1-B:E2'
+    path=tmp_path/'cpm.tsv'
+    path.write_text('cohort\tdonor\tevent_uid\tCPM\naged\tA\t'+event+'\t12.5\nMDS\tD\t'+event+'\t0\nMDS\tD0\t'+event+'\t\n')
+    roster={'aged':['A'],'MDS':['D','D0']}
+    rows=native_psi_records(path,roster,['aged','MDS'],event,value_scale='cpm',value_column='CPM')
+    assert [r['PSI'] for r in rows]==[12.5,0.0,None]
+    with pytest.raises(ValueError,match='whole numbers'):
+        native_psi_records(path,roster,['aged','MDS'],event,value_scale='count',value_column='CPM')
+    rows=native_psi_records(path,roster,['aged','MDS'],event,value_scale='log2count',value_column='CPM')
+    assert [r['PSI'] for r in native_psi_records(path,roster,['aged','MDS'],event,value_scale='log2cpm',value_column='CPM')]==[12.5,0.0,None]
+    assert [r['PSI'] for r in rows]==[12.5,0.0,None]
+    psi=tmp_path/'psi.tsv'
+    psi.write_text('cohort\tdonor\tevent_uid\tPSI\naged\tA\t'+event+'\t12.5\nMDS\tD\t'+event+'\t0\nMDS\tD0\t'+event+'\t\n')
+    with pytest.raises(ValueError,match=r'within \[0,1\]'):
+        native_psi_records(psi,roster,['aged','MDS'],event)
+    neg=tmp_path/'neg.tsv'
+    neg.write_text('cohort\tdonor\tevent_uid\tCPM\naged\tA\t'+event+'\t-1\nMDS\tD\t'+event+'\t0\nMDS\tD0\t'+event+'\t\n')
+    with pytest.raises(ValueError,match='non-negative'):
+        native_psi_records(neg,roster,['aged','MDS'],event,value_scale='cpm',value_column='CPM')
+    with pytest.raises(ValueError,match='non-negative'):
+        native_psi_records(neg,roster,['aged','MDS'],event,value_scale='log2count',value_column='CPM')
+    counts=tmp_path/'counts.tsv'
+    counts.write_text('cohort\tdonor\tevent_uid\tcount\naged\tA\t'+event+'\t40\naged\tA2\t'+event+'\t31\nMDS\tD\t'+event+'\t2\nMDS\tD0\t'+event+'\t\n')
+    rj=tmp_path/'roster.json';rj.write_text(json.dumps({'aged':['A','A2'],'MDS':['D','D0']}))
+    out=tmp_path/'counts.pdf'
+    result=main(['--psi-table',str(counts),'--event-uid',event,'--donor-roster',str(rj),'--value-scale','count','--value-column','count',
+                 '--cohort-order','aged','MDS','--y-min','0','--y-max','55','--out',str(out)])
+    assert out.exists() and result['value_scale']=='count' and result['all_defined_points_in_view']
+    with pytest.raises(ValueError,match='y-max <= 1.2'):
+        main(['--psi-table',str(psi),'--event-uid',event,'--donor-roster',str(rj),'--cohort-order','aged','MDS',
+              '--y-min','0','--y-max','55','--out',str(tmp_path/'psi_bad.pdf')])
+
+
+def test_display_options_keep_values_and_record_the_caption(tmp_path):
+    event='A:E1-B:E2'
+    counts=tmp_path/'counts.tsv'
+    counts.write_text('cohort\tdonor\tevent_uid\tcount\naged\tA\t'+event+'\t40\naged\tA2\t'+event+'\t31\nMDS\tD\t'+event+'\t2\nMDS\tD0\t'+event+'\t\n')
+    rj=tmp_path/'roster.json';rj.write_text(json.dumps({'aged':['A','A2'],'MDS':['D','D0']}))
+    cap=tmp_path/'cap.txt';cap.write_text('Short caption.')
+    base=['--psi-table',str(counts),'--event-uid',event,'--donor-roster',str(rj),'--value-scale','count','--value-column','count',
+          '--cohort-order','aged','MDS','--y-min','0','--y-max','55','--caption-file',str(cap)]
+    plain=main(base+['--out',str(tmp_path/'plain.pdf')])
+    styled=main(base+['--font-scale','1.35','--title-italic','--no-figure-caption','--title','G1 > G2\n(123)','--out',str(tmp_path/'styled.pdf')])
+    assert [r['PSI'] for r in styled['records']]==[r['PSI'] for r in plain['records']]==[40.0,31.0,2.0,None]
+    assert styled['caption']==plain['caption'] and styled['caption'].startswith('Short caption.')
+    assert (tmp_path/'styled.pdf').exists() and (tmp_path/'plain.pdf').exists()

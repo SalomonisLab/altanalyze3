@@ -84,13 +84,41 @@ def encode_predictions(linear, encoding):
     shifted = linear + offset
     if not np.isfinite(shifted).all() or np.any(shifted <= 0):
         raise ValueError("A mean cannot be represented in the declared log scale; do not add a new pseudocount.")
-    return np.log(shifted) / np.log(base)
+    return (np.log1p(linear) if offset == 1 else np.log(shifted)) / np.log(base)
+
+
+def uses_native_lipid_test_scale(adata):
+    return (adata.uns.get('modality') == 'lipids'
+            and adata.uns.get('statistical_test_scale') == 'native_relative_log2')
+
+
+def statistical_values(values, adata):
+    """Decode public lipid expression for the unchanged fitted-scale tests."""
+    if not uses_native_lipid_test_scale(adata):
+        return values
+    encoding = prediction_encoding(adata)
+    if encoding[0] == 'native_relative_log2':
+        return values
+    if encoding != ('log2p1', 2., 1.):
+        raise ValueError('Lipid statistical-test input has an incompatible expression encoding.')
+    from altanalyze3.components.rna2lipid.output_scale import expression_to_native
+    return expression_to_native(values.toarray() if hasattr(values,'toarray') else values)
+
+
+def statistical_view(adata):
+    if not uses_native_lipid_test_scale(adata) or prediction_encoding(adata)[0] == 'native_relative_log2':
+        return adata
+    import anndata as ad
+    import copy
+    uns=copy.deepcopy(dict(adata.uns))
+    uns.update(expression_scale='native_relative_log2',log_base=2.,log_pseudocount=0.,log1p={'base':2.})
+    return ad.AnnData(X=statistical_values(adata.X,adata),obs=adata.obs.copy(),var=adata.var.copy(),uns=uns)
 
 
 def fold_convention(adata):
     scale, base, offset = prediction_encoding(adata)
     return {"expression_scale": scale, "log_base": base, "source_pseudocount": offset,
             "fold_statistic": "ratio_of_arithmetic_mean_linear_predictions",
-            "fold_pseudocount": 0.0, "feature_total_normalized": False,
+            "fold_pseudocount": 0.0, "feature_total_normalized": bool(adata.uns.get('feature_panel_total_normalized',False)),
             "BH_policy": "complete_imputed_feature_panel_no_abundance_filter",
             "zero_mean_policy": "one_zero: infinite_log2_fold; both_zero: undefined_log2_fold"}

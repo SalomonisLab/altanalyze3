@@ -10,7 +10,7 @@ import argparse
 import json
 import subprocess
 import sys
-from ..bam.clonal_inference.integrity import require, sha256
+from ..bam.isophylo.integrity import require, sha256
 
 
 def resolve(base, value):
@@ -27,14 +27,14 @@ def run_manifest(manifest, output, patient=None, refit=False, section='all', inc
     patients=cfg['patients']
     require(patient is None or patient in patients,'Unknown patient: '+str(patient))
     if section in ['all','clones']:
-        from ..bam.clonal_inference.detection_plotting import render
+        from ..bam.isophylo.detection_plotting import render
         for name,p in patients.items():
             if patient is not None and name!=patient:continue
             inputs=resolve(base,p['inputs']);result=resolve(base,p['result'])
             require(not (refit and p.get('reporting_workflow') == 'final-revised-1'), 'final-revised-1 renders saved lineage reports; refitting is a separate workflow')
             if refit:
                 result=out/name/'fit'
-                command=[sys.executable,'-m','altanalyze3.components.bam.clonal_inference','--matrix',str(inputs/'calls.npz'),'--cells',str(inputs/'cells.tsv'),'--events',str(inputs/'events.tsv'),'--contract',str(resolve(base,p['fit_contract'])),'--detector',str(inputs/'detector.npz'),'--sex',p['sex'],'--output',str(result)]
+                command=[sys.executable,'-m','altanalyze3.components.bam.isophylo','--matrix',str(inputs/'calls.npz'),'--cells',str(inputs/'cells.tsv'),'--events',str(inputs/'events.tsv'),'--contract',str(resolve(base,p['fit_contract'])),'--detector',str(inputs/'detector.npz'),'--sex',p['sex'],'--output',str(result)]
                 subprocess.run(command,check=True)
             if p.get('reporting_workflow') == 'final-revised-1':
                 require(not refit, 'final-revised-1 renders saved lineage reports; refitting is a separate workflow')

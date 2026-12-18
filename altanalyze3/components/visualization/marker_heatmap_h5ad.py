@@ -1653,7 +1653,7 @@ def _plot_heatmap(
         norm=norm,
         interpolation="none",
     )
-    # Same protocol as fastCNV.py:1140. Without it matplotlib embeds one image pixel per
+    # Same protocol as the rna2cnv heatmap. Without it matplotlib embeds one image pixel per
     # matrix cell: a 289,066-cell heatmap wrote a 289066 x 1160 image, 335 million pixels,
     # into a 1,007 MB PDF. set_rasterized re-renders this artist through the raster backend
     # at the save dpi, so the stamp is sized to the page. Text, axes, labels, the colour bar

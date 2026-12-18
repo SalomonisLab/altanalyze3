@@ -1,10 +1,10 @@
-# Clonal prediction and Figure 4 workflows
+# IsoPhylo — Clonal prediction and Figure 4 workflows
 
 The reviewed `detection-tree` model and `no-mutant-call-WT-v1` policy are unchanged. New visualizers are now callable AltAnalyze3 modules rather than session scripts. All input cells/events remain in inference. WT is an operational no-accepted-mutant-call category, not proof of genome-wide normality.
 
 ## Defaults
 
-`python -m altanalyze3.components.bam.clonal_inference.detection_plotting --result RESULT --input INPUT --output OUT` exports the existing eight standard plot types (sensitivity requires `--sensitivity-root`), **plus** the compact source heatmap and clinical cell-state/clone alluvial by default. `--legacy-vector-only` explicitly replays the historical standard suite. Original vector source heatmaps are still available; the default compact companion uses a 600 dpi raster layer with 0.15 pt marks and editable vector text.
+`python -m altanalyze3.components.bam.isophylo.detection_plotting --result RESULT --input INPUT --output OUT` exports the existing eight standard plot types (sensitivity requires `--sensitivity-root`), **plus** the compact source heatmap and clinical cell-state/clone alluvial by default. `--legacy-vector-only` explicitly replays the historical standard suite. Original vector source heatmaps are still available; the default compact companion uses a 600 dpi raster layer with 0.15 pt marks and editable vector text.
 
 `python -m altanalyze3.components.visualization.clone_figure_workflow --manifest manifest.json --output OUT` orchestrates saved-fit reporting for every declared patient, evidence rings, exact UMAP matching, native AltAnalyze2 rendering and companion clone/timepoint panels. `--section clones|rings|umap` permits independent scheduled jobs; `--patient` selects a declared patient, never cells inside a patient. Reports have separate filenames for each scheduled unit. `--refit` explicitly reruns the unchanged default model against the current fit contract. Submit real fits and figure suites with bsub; the notebook provides launch commands. No external shell command is constructed from input metadata.
 

@@ -46,3 +46,61 @@ def test_default_layout_and_cli_are_backward_compatible(tmp_path):
         assert remote._render_selected(args,source,str(tmp_path/'cli.pdf'),None)
     assert draw.call_args.kwargs['equal_panel_heights'] is True
     assert draw.call_args.args[0] is source
+
+
+def empty_group_response():
+    source=response()
+    source['panels'][1]=dict(condition='Pre',n_molecules=0,molecules=[])
+    return source
+
+
+def test_keep_empty_panels_draws_every_group_with_a_zero_read_note(tmp_path):
+    # Trans-splicing ISV (2026-12-10): a group whose reads all fail the display filter vanished from the
+    # four-group figure (IGHJ6/IGHD lost MDS-pre-other). The opt-in keeps its panel and says it is empty.
+    source=empty_group_response();before=deepcopy(source);figures=[]
+    with patch.object(remote.plt,'close',side_effect=lambda fig: figures.append(fig)):
+        assert remote.render(source,str(tmp_path/'kept.pdf'),show_read_labels=False,
+                             equal_panel_heights=True,keep_empty_panels=True)
+    assert source==before
+    boxes=panel_boxes(figures[-1]);assert len(boxes)==4
+    labels=[t.get_text() for t in figures[-1].axes[0].texts]
+    assert labels.count('Pre')==1 and any('0 reads' in t for t in labels)
+    assert any(t.startswith('No reads drawn') for t in labels)
+
+
+def test_empty_panels_are_dropped_by_default_and_all_empty_writes_nothing(tmp_path):
+    figures=[]
+    with patch.object(remote.plt,'close',side_effect=lambda fig: figures.append(fig)):
+        assert remote.render(empty_group_response(),str(tmp_path/'default.pdf'),show_read_labels=False)
+    assert len(panel_boxes(figures[-1]))==3
+    none=response()
+    for p in none['panels']:
+        p.update(n_molecules=0,molecules=[])
+    assert remote.render(none,str(tmp_path/'none.pdf'),show_read_labels=False,keep_empty_panels=True) is False
+    assert not (tmp_path/'none.pdf').exists()
+    args=remote.build_arg_parser().parse_args(['--run_dir',str(tmp_path),'--gene','G','--keep-empty-panels'])
+    with patch.object(remote,'render',return_value=True) as draw:
+        assert remote._render_selected(args,response(),str(tmp_path/'cli.pdf'),None)
+    assert draw.call_args.kwargs['keep_empty_panels'] is True
+
+
+def test_shared_row_scale_keeps_absolute_group_differences(tmp_path):
+    # Trans-splicing ISV (2026-12-10): per-panel row scaling drew a 41-read group taller than a 66-read group
+    # (sparse-row expansion), so the figure hid absolute differences between groups. The opt-in uses one row
+    # height in every panel: panel bodies then differ by READ_PX per read, and equal heights only pad.
+    source=response();before=deepcopy(source);figures=[]
+    with patch.object(remote.plt,'close',side_effect=lambda fig: figures.append(fig)):
+        assert remote.render(deepcopy(source),str(tmp_path/'default.pdf'),show_read_labels=False)   # the default layout writes into its input
+        assert remote.render(source,str(tmp_path/'shared.pdf'),show_read_labels=False,shared_row_scale=True)
+        assert remote.render(source,str(tmp_path/'shared_equal.pdf'),show_read_labels=False,shared_row_scale=True,equal_panel_heights=True)
+    assert source==before
+    default,shared,shared_equal=(panel_boxes(f) for f in figures[-3:])
+    assert default[1]>default[0]          # the defect: 41 reads drawn taller than 66 reads
+    n=[66,41,45,45]
+    for i in range(1,4):                  # shared: body differences equal READ_PX per read
+        assert shared[0]-shared[i]==pytest.approx(remote.READ_PX*(n[0]-n[i]))
+    assert shared_equal==pytest.approx([shared_equal[0]]*4)
+    args=remote.build_arg_parser().parse_args(['--run_dir',str(tmp_path),'--gene','G','--shared-row-scale'])
+    with patch.object(remote,'render',return_value=True) as draw:
+        assert remote._render_selected(args,source,str(tmp_path/'cli.pdf'),None)
+    assert draw.call_args.kwargs['shared_row_scale'] is True

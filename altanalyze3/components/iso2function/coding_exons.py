@@ -19,7 +19,10 @@ from .protein_impact import dump,sha,table,write,op
 SCHEMA='iso2function-coding-exon-map-v1'
 
 
-def assign_exon_labels(model, reference):
+UNANNOTATED_STATUS='assigned_with_unannotated_sequence'
+
+
+def assign_exon_labels(model, reference, label_unannotated=False):
     """Annotate existing CDS blocks with AltAnalyze reference exon-group IDs.
 
     E4.1/E4.2 are regions of exon group E4, not different physical exons.
@@ -28,6 +31,10 @@ def assign_exon_labels(model, reference):
     A reference row carrying label_prefix belongs to a partner gene of a multi-gene
     model; its IDs stay gene-qualified (CLK1:E4, ENSG...:E4.1) so they are never
     confused with the registered gene's own exon numbers.
+    label_unannotated (opt-in, default off): a block the reference does not fully cover keeps
+    every covering ID and adds the word 'unannotated' (e.g. E7/unannotated, or unannotated
+    alone), with status assigned_with_unannotated_sequence and its uncovered length in
+    unannotated_nt. No number is invented. Off, such a block stays unresolved_reference_coverage.
     """
     reference=[r for r in reference if _norm_chrom(r['chrom'])==_norm_chrom(model['chrom'])
                and r['strand']==model['strand']]
@@ -39,6 +46,9 @@ def assign_exon_labels(model, reference):
         for start,end in sorted((max(lo,r['start']),min(hi,r['end'])) for r in hits):
             if start>covered:break
             covered=max(covered,end+1)
+        union=0;edge=lo-1
+        for start,end in sorted((max(lo,r['start']),min(hi,r['end'])) for r in hits):
+            if end>edge:union+=end-max(start,edge+1)+1;edge=end
         parents=[]
         for r in hits:
             match=re.fullmatch(r'([EIU]\d+)\.\d+',r['exon_id'])
@@ -49,6 +59,9 @@ def assign_exon_labels(model, reference):
                      altanalyze_exon_ids=parents,
                      exon_label='/'.join(parents) if covered>hi else '',
                      exon_label_status='assigned' if covered>hi else 'unresolved_reference_coverage')
+        if covered<=hi and label_unannotated:
+            block.update(exon_label='/'.join(parents+['unannotated']),exon_label_status=UNANNOTATED_STATUS,
+                         unannotated_nt=hi-lo+1-union)
     return model
 
 
@@ -60,7 +73,7 @@ def _partners(model):
     return list(zip(genes,symbols or genes))
 
 
-def annotate_exon_map(mapped,index_path):
+def annotate_exon_map(mapped,index_path,label_unannotated=False):
     """Read required genes from ISV's gene_model schema without AnnData loading."""
     index_path=Path(config.require(index_path,'ISV AltAnalyze gene-model index'))
     references={}
@@ -76,11 +89,14 @@ def annotate_exon_map(mapped,index_path):
     finally:connection.close()
     for model in mapped:
         assign_exon_labels(model,references[model['ensg']]+[dict(r,label_prefix=symbol)
-                                                            for gene,symbol in _partners(model) for r in references[gene]])
+                                                            for gene,symbol in _partners(model) for r in references[gene]],
+                           label_unannotated=label_unannotated)
     digest=__import__('hashlib').sha256(json.dumps(references,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return dict(index_path=str(index_path),queried_gene_rows_sha256=digest,
                 reference_rows=sum(map(len,references.values())),
                 unresolved_blocks=sum(e['exon_label_status']!='assigned' for m in mapped for e in m['segments']),
+                label_unannotated=bool(label_unannotated),
+                unannotated_labelled_blocks=sum(e['exon_label_status']==UNANNOTATED_STATUS for m in mapped for e in m['segments']),
                 label_rule='AltAnalyze exon-group IDs (E4 from E4.1/E4.2); I marks reference intronic sequence; combined blocks retain every group; never renumbered per isoform'),references
 
 
@@ -89,11 +105,16 @@ def peptide_segments(exons,cds_min,cds_max,strand,protein_aa):
 
     Protein boundaries are continuous 0-based AA edges. Fractional edges retain
     codons split across exons instead of rounding them to different residues.
+    The genomic CDS may exceed the peptide by a stop codon (3 nt) or by a trailing
+    partial codon (1-2 nt) when the ORF runs to the transcript end without a stop;
+    both are clipped from the 3' end and returned as the terminal remainder.
     """
     if strand not in ('+','-'):raise ValueError('Unresolved coding strand')
     blocks=sorted(coding_blocks(exons,cds_min,cds_max),reverse=strand=='-')
     expected=3*int(protein_aa);total=sum(hi-lo+1 for lo,hi in blocks)
-    if total not in (expected,expected+3):raise ValueError('Genomic coding length differs from verified peptide')
+    if total not in (expected,expected+1,expected+2,expected+3):raise ValueError('Genomic coding length differs from verified peptide')
+    if total-expected in (1,2) and (cds_max<max(b for _,b in exons) if strand=='+' else cds_min>min(a for a,_ in exons)):
+        raise ValueError('Partial terminal codon without an open transcript 3\' end')
     offset=0;out=[]
     for lo,hi in blocks:
         nt=min(hi-lo+1,max(0,expected-offset))
@@ -142,14 +163,22 @@ def build_coding_exon_map(base,impact,models,sequences,index_path):
     wanted={r['isoform_id']:r for r in models}
     if audited.keys()!=wanted.keys():raise ValueError('Incomplete genomic audit roster')
     index=StructureIndex(str(config.require(index_path,'registered ISV structure index')))
-    indexed={}
+    indexed={};registered_gene={}
     try:
         for tid,m in wanted.items():
-            # Do not permit an arbitrary first row or a bare-molecule collision.
-            rows=index._con.execute('SELECT chrom,strand,exons FROM structures WHERE gene=? AND tid_base=?',
-                                    (m['ensg'],strip_version(tid))).fetchall()
-            if len(set(rows))!=1:raise ValueError('Exact indexed native identity unresolved or ambiguous: '+tid)
-            geometry=index.geometry(m['ensg'],tid)
+            # Do not permit an arbitrary first row or a bare-molecule collision. A multi-gene model may be
+            # registered under one of its partner genes; exactly one gene of {own, partners} may hold it.
+            hits={}
+            # A read-through gene is searched only when the hash-checked protein-impact audit accepted it.
+            readthrough=audited[tid].get('readthrough_gene') or ''
+            for gene in [m['ensg']]+[g for g,_ in _partners(m)]+([readthrough] if readthrough else []):
+                rows=index._con.execute('SELECT chrom,strand,exons FROM structures WHERE gene=? AND tid_base=?',
+                                        (gene,strip_version(tid))).fetchall()
+                if rows:hits[gene]=rows
+            if len(hits)!=1 or len(set(next(iter(hits.values()))))!=1:
+                raise ValueError('Exact indexed native identity unresolved or ambiguous: '+tid)
+            registered_gene[tid]=next(iter(hits))
+            geometry=index.geometry(registered_gene[tid],tid)
             if not geometry:raise ValueError('ISV registered geometry unresolved: '+tid)
             indexed[tid]=geometry
     finally:index._con.close()
@@ -165,7 +194,7 @@ def build_coding_exon_map(base,impact,models,sequences,index_path):
             if len(p)<9 or p[2]!='exon':continue
             attr=parse_attrs(p[8]);tid=strip_version(attr.get('transcript_id',''))
             if tid not in wanted:continue
-            if strip_version(attr.get('gene_id',''))!=wanted[tid]['ensg']:raise ValueError('Registered gene differs: '+tid)
+            if strip_version(attr.get('gene_id',''))!=registered_gene[tid]:raise ValueError('Registered gene differs: '+tid)
             info=(p[0],p[6])
             if tid in metadata and metadata[tid]!=info:raise ValueError('Mixed genomic loci for native protein: '+tid)
             metadata[tid]=info;registered[tid].append((int(p[3]),int(p[4])))
@@ -182,7 +211,9 @@ def build_coding_exon_map(base,impact,models,sequences,index_path):
         g=indexed[tid];exons=sorted(registered[tid]);c=cds[tid];old=audited[tid]
         if sorted(g['exons'])!=exons or (g['chrom'],g['strand'])!=metadata[tid]:
             raise ValueError('ISV indexed geometry differs from pinned native GFF: '+tid)
-        if (strip_version(c['Gene ID'])!=m['ensg'] or _norm_chrom(c['Chromosome'])!=_norm_chrom(metadata[tid][0])
+        # coding_regions.txt may list a multi-gene model under one of its partner genes (see protein_impact).
+        if (strip_version(c['Gene ID']) not in {m['ensg'],*(g for g,_ in _partners(m)),*([old['readthrough_gene']] if old.get('readthrough_gene') else [])}
+                or _norm_chrom(c['Chromosome'])!=_norm_chrom(metadata[tid][0])
                 or c['Strand']!=metadata[tid][1]):
             raise ValueError('Native CDS locus differs from registered model: '+tid)
         aa=len(sequences[tid])
@@ -223,7 +254,8 @@ def run_protein_exon_map(args):
     else:
         mapped,sources=build_coding_exon_map(base,impact,models,sequences,args.isv_structure_index)
     if getattr(args,'gene_model_index',None):
-        sources['altanalyze_exon_labels'],reference_rows=annotate_exon_map(mapped,args.gene_model_index)
+        sources['altanalyze_exon_labels'],reference_rows=annotate_exon_map(mapped,args.gene_model_index,
+            label_unannotated=getattr(args,'label_unannotated_coding',False))
         dump(out/'altanalyze_gene_model_rows.json',reference_rows)
     dump(out/'coding_exon_map.json',mapped)
     rows=[{k:json.dumps(v,separators=(',',':')) if isinstance(v,list) else v

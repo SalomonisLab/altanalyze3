@@ -7,8 +7,8 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.collections import PolyCollection
 from matplotlib.patches import Patch, Rectangle
-from altanalyze3.components.bam.clonal_inference.detection_plotting import require_arial
-from altanalyze3.components.bam.clonal_inference.integrity import sha256
+from altanalyze3.components.bam.isophylo.detection_plotting import require_arial
+from altanalyze3.components.bam.isophylo.integrity import sha256
 
 def render(input_dir, figures, output, patient=None, include_unassigned=False):
     I = Path(input_dir)

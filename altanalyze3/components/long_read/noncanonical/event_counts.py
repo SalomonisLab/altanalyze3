@@ -37,9 +37,10 @@ def run(config):
     done=out/'COMPLETE.json'
     if done.exists():return verify_receipt(done,config)
     verify_receipt(root/'reconciliation/COMPLETE.json',config)
-    db=sqlite3.connect(f'file:{root / "reconciliation/evidence.sqlite"}?mode=ro',uri=True)
+    from .ledger import open_evidence,read_cells
+    db=open_evidence(config)
     annotations=import_barcode_clusters([config['barcode_clusters']]);sources={s['source_id']:s for s in config['sources']}
-    cells,cell_rows=complete_cell_roster(db.execute('SELECT DISTINCT source_id,barcode FROM reads'),annotations,sources)
+    cells,cell_rows=complete_cell_roster(read_cells(config,db),annotations,sources)
     cell_index={key:i for i,key in enumerate(cells)}
     obs=pd.DataFrame(cell_rows,index=[json.dumps(k,separators=(',',':')) for k in cells])
     # Status is a separate matrix layer. A source query is counted once per event,

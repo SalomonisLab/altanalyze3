@@ -26,6 +26,24 @@ def test_negative_strand_is_in_transcription_order_with_stop_at_low_end():
 def test_unexplained_genomic_length_never_gets_silently_trimmed():
     with pytest.raises(ValueError,match='differs from verified peptide'):
         peptide_segments([(1,20)],1,20,'+',3)
+    with pytest.raises(ValueError,match='differs from verified peptide'):
+        peptide_segments([(1,13)],1,13,'+',3)
+
+
+@pytest.mark.parametrize('extra',[1,2])
+def test_trailing_partial_codon_is_clipped_from_the_3prime_end(extra):
+    rows,rest=peptide_segments([(10,14),(30,33+extra)],10,33+extra,'+',3)
+    assert rest==extra and rows[-1]['visible_genomic_end']==33 and rows[-1]['aa_end0']==3
+    rows,rest=peptide_segments([(10-extra,14),(30,33)],10-extra,33,'-',3)
+    assert rest==extra and rows[-1]['visible_genomic_start']==10 and rows[-1]['aa_end0']==3
+
+
+@pytest.mark.parametrize('extra',[1,2])
+def test_partial_codon_inside_the_transcript_is_refused(extra):
+    with pytest.raises(ValueError,match='Partial terminal codon'):
+        peptide_segments([(10,14),(30,40)],10,33+extra,'+',3)
+    with pytest.raises(ValueError,match='Partial terminal codon'):
+        peptide_segments([(1,14),(30,33)],10-extra,33,'-',3)
 
 
 def test_shared_exon_colors_do_not_depend_on_sequence_change_categories():
@@ -36,26 +54,28 @@ def test_shared_exon_colors_do_not_depend_on_sequence_change_categories():
     assert a['segments'][0]['exon_group']==b['segments'][0]['exon_group']==1
 
 
-def fixture(tmp_path,bad_index=False,chr_prefix=False):
+def fixture(tmp_path,bad_index=False,chr_prefix=False,registered='ENSG1',partner=None,readthrough=None):
     gff=tmp_path/'combined.gff.gz'
     import gzip
     with gzip.open(gff,'wt') as f:
         for lo,hi in [(10,14),(30,36)]:
             chrom='chr1' if chr_prefix else '1'
-            f.write(f'{chrom}\tbam\texon\t{lo}\t{hi}\t.\t+\t.\tgene_id "ENSG1";transcript_id "N.source";\n')
+            f.write(f'{chrom}\tbam\texon\t{lo}\t{hi}\t.\t+\t.\tgene_id "{registered}";transcript_id "N.source";\n')
     coding=tmp_path/'coding_regions.txt'
-    write(coding,[{'Transcript ID':'N.source','Gene ID':'ENSG1','Chromosome':'1','Strand':'+',
+    write(coding,[{'Transcript ID':'N.source','Gene ID':registered,'Chromosome':'1','Strand':'+',
                    'CDS Genomic Min':10,'CDS Genomic Max':36,'Protein Length':3,'NMD Status':'Not-NMD'}])
     native=tmp_path/'native_genomic_audit.tsv'
     write(native,[dict(isoform_id='N.source',native_exon_count=2,genomic_cds_nt=12,
-                       coding_regions_aa=3,coding_regions_nmd='Not-NMD',protein_fasta_aa=3,source_table_nmd='Not-NMD')])
+                       coding_regions_aa=3,coding_regions_nmd='Not-NMD',protein_fasta_aa=3,source_table_nmd='Not-NMD',
+                       **(dict(readthrough_gene=readthrough) if readthrough else {}))])
     db=tmp_path/'structures.db';c=sqlite3.connect(db)
     c.execute('create table structures(gene,tid,tid_base,chrom,strand,source,exons)')
     c.execute('insert into structures values (?,?,?,?,?,?,?)',
-              ('ENSG1','N.source','N.source','chr1' if chr_prefix else '1','+','bam','10-15,31-36' if bad_index else '10-14,30-36'))
+              (registered,'N.source','N.source','chr1' if chr_prefix else '1','+','bam','10-15,31-36' if bad_index else '10-14,30-36'))
     c.commit();c.close()
     impact=dict(inputs={str(p):sha(p) for p in [gff,coding]},outputs={native.name:sha(native)})
-    models=[dict(gene_symbol='G',isoform_id='N.source',ensg='ENSG1',nmd='Not-NMD',reported_aa='3',protein_sha256='fixed')]
+    models=[dict(gene_symbol='G',isoform_id='N.source',ensg='ENSG1',nmd='Not-NMD',reported_aa='3',protein_sha256='fixed',
+                 **(dict(partner_ensg=partner,partner_gene_symbol='GB') if partner else {}))]
     return impact,models,db
 
 
@@ -145,3 +165,47 @@ def test_partner_gene_exons_of_a_multi_gene_model_are_gene_qualified(tmp_path):
     # Without partner_ensg the partner block stays unresolved, exactly as before.
     assert single['segments'][1]['exon_label_status']=='unresolved_reference_coverage'
     assert source['unresolved_blocks']==1 and set(rows)=={'ENSG1','ENSG2'}
+
+
+def test_multi_gene_model_registered_under_its_partner_gene_is_attested(tmp_path):
+    impact,models,db=fixture(tmp_path,registered='ENSG2',partner='ENSG2')
+    rows,source=build_coding_exon_map(tmp_path,impact,models,{'N.source':'MAA'},db)
+    assert source['indexed_rows_attested']==1 and rows[0]['ensg']=='ENSG1' and rows[0]['partner_ensg']=='ENSG2'
+
+
+@pytest.mark.parametrize('partner',['ENSG2',None])
+def test_model_registered_under_a_gene_outside_its_partner_set_is_refused(tmp_path,partner):
+    impact,models,db=fixture(tmp_path,registered='ENSG3',partner=partner)
+    with pytest.raises(ValueError,match='identity unresolved'):
+        build_coding_exon_map(tmp_path,impact,models,{'N.source':'MAA'},db)
+
+
+def test_readthrough_gene_from_the_audit_is_attested(tmp_path):
+    impact,models,db=fixture(tmp_path,registered='ENSG9',partner='ENSG2',readthrough='ENSG9')
+    rows,source=build_coding_exon_map(tmp_path,impact,models,{'N.source':'MAA'},db)
+    assert source['indexed_rows_attested']==1 and rows[0]['ensg']=='ENSG1'
+
+
+def test_readthrough_gene_absent_from_the_audit_is_refused(tmp_path):
+    impact,models,db=fixture(tmp_path,registered='ENSG9',partner='ENSG2')
+    with pytest.raises(ValueError,match='identity unresolved'):
+        build_coding_exon_map(tmp_path,impact,models,{'N.source':'MAA'},db)
+
+
+def test_opt_in_labels_uncovered_coding_sequence_as_unannotated_without_a_number():
+    # 10-40 is covered by E8.1 (10-20) and E9.1 (30-40); 21-29 (9 nt) lies outside every reference region.
+    model=dict(chrom='1',strand='+',segments=[dict(visible_genomic_start=10,visible_genomic_end=40),
+                                             dict(visible_genomic_start=60,visible_genomic_end=75),
+                                             dict(visible_genomic_start=30,visible_genomic_end=40)])
+    assign_exon_labels(model,[region('E8.1',10,20,'+'),region('E9.1',30,40,'+')],label_unannotated=True)
+    partly,none,full=model['segments']
+    assert partly['exon_label']=='E8/E9/unannotated' and partly['unannotated_nt']==9
+    assert partly['exon_label_status']=='assigned_with_unannotated_sequence'
+    assert none['exon_label']=='unannotated' and none['unannotated_nt']==16 and none['altanalyze_exon_ids']==[]
+    assert full['exon_label']=='E9' and full['exon_label_status']=='assigned' and 'unannotated_nt' not in full
+
+
+def test_unannotated_label_is_off_by_default():
+    model=dict(chrom='1',strand='+',segments=[dict(visible_genomic_start=60,visible_genomic_end=75)])
+    assign_exon_labels(model,[region('E8.1',10,20,'+')])
+    assert model['segments'][0]['exon_label']=='' and model['segments'][0]['exon_label_status']=='unresolved_reference_coverage'

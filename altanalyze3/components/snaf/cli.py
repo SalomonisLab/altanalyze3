@@ -368,15 +368,31 @@ def run_snaf(args):
         control_stats_path=(str(args.control_stats) if getattr(args, 'control_stats', None) else None),
         control_n_max=_load_control_n_max(getattr(args, 'control_n_max', None)))
 
-    jcmq = snaf.JunctionCountMatrixQuery(
-        junction_count_matrix=df, cores=args.cpus, add_control=add_control,
-        not_in_db=args.not_in_db, outdir=outdir, filter_mode=args.filter_mode,
-        min_samples=getattr(args, 'min_samples', 1),
-        max_bayests_percentile=getattr(args, 'max_bayests_percentile', None))
     import time as _t
-    _tj = _t.time()
-    jcmq.run(hlas=hlas, strict=args.strict, outdir=outdir, name='after_prediction.p')
-    print('[STAGE-TIMING] jcmq.run total (translate+bind+immuno): {:.1f}s'.format(_t.time()-_tj)); _tg = _t.time()
+    # --resume_t: skip translation, binding and immunogenicity (jcmq.run) when its pickle is
+    # already on disk. generate_results() reads only that pickle plus the globals that
+    # snaf.initialize() set above, so the pickle is the only thing it takes from run(). Log
+    # what is reused so the provenance of the reused artefact is in the run's own log.
+    _pkl = os.path.join(outdir, 'after_prediction.p')
+    _resume = bool(getattr(args, 'resume_t', False)) and \
+        os.path.exists(_pkl) and os.path.getsize(_pkl) > 0
+    if getattr(args, 'resume_t', False) and not _resume:
+        logger.warning('--resume_t given but %s is absent or empty; running jcmq.run normally', _pkl)
+    if _resume:
+        logger.warning('--resume_t: skipping jcmq.run(); reusing %s (%.1f MB, written %s)',
+                       _pkl, os.path.getsize(_pkl) / 1e6,
+                       _t.strftime('%Y-%m-%d %H:%M:%S', _t.localtime(os.path.getmtime(_pkl))))
+        print('[STAGE-TIMING] jcmq.run SKIPPED (--resume_t); reusing {}'.format(_pkl), flush=True)
+    else:
+        jcmq = snaf.JunctionCountMatrixQuery(
+            junction_count_matrix=df, cores=args.cpus, add_control=add_control,
+            not_in_db=args.not_in_db, outdir=outdir, filter_mode=args.filter_mode,
+            min_samples=getattr(args, 'min_samples', 1),
+            max_bayests_percentile=getattr(args, 'max_bayests_percentile', None))
+        _tj = _t.time()
+        jcmq.run(hlas=hlas, strict=args.strict, outdir=outdir, name='after_prediction.p')
+        print('[STAGE-TIMING] jcmq.run total (translate+bind+immuno): {:.1f}s'.format(_t.time()-_tj))
+    _tg = _t.time()
     snaf.JunctionCountMatrixQuery.generate_results(
         path=os.path.join(outdir, 'after_prediction.p'), outdir=outdir)
     print('[STAGE-TIMING] generate_results (burden+freq+symbols): {:.1f}s'.format(_t.time()-_tg))

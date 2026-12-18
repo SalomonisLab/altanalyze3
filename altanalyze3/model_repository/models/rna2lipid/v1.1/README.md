@@ -1,5 +1,5 @@
 # rna2lipid v1.1
 
-- [lung](lung/README.md): observed-default
+- [lung](lung/README.md): internal-evaluation
 
-[Download model artifacts](https://github.com/SalomonisLab/scalable-models/releases/tag/rna2lipid-v1.1).
+[Download published model artifacts](https://github.com/SalomonisLab/scalable-models/releases/tag/rna2lipid-v1.1).

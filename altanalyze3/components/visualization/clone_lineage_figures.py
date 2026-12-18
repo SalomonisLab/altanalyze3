@@ -10,8 +10,8 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from .clone_source_heatmap import render as heatmap
 from .clone_alluvial import render as alluvial
-from ..bam.clonal_inference.detection_fishplot import clinical_fish_figure
-from ..bam.clonal_inference.plotting import specimen_order
+from ..bam.isophylo.detection_fishplot import clinical_fish_figure
+from ..bam.isophylo.plotting import specimen_order
 
 
 def render(inputs, figures, output, config=None, include_unassigned=False, review_panel=True):

@@ -1,0 +1,8 @@
+{
+  "assigned_on": "2026-11-26",
+  "bundle_sha256": "e67f2ac72abfc79ba4fb1e006c08ad664bd8297a585c156f62b412defb887689",
+  "historical_model_identity_preserved": true,
+  "note": "Historical v1.1 deployment records remain historical evidence; the new single-cell default is v1.2.",
+  "object_class": "lung_bulk_CPM_evaluation",
+  "scope": "Internal bulk evaluation only"
+}

@@ -262,11 +262,11 @@ def compute(config):
     known_ts = {k for k, s in geometry.items() if s == 'distinct_locus_spliced_candidate' and k in catalog and catalog[k][0] == 'known'}
 
     circ_reads, circ_events, circ_by_source = circrna_reads(root / 'circrna/evidence', circ_classes)
-    db = sqlite3.connect(f"file:{root / 'reconciliation/evidence.sqlite'}?mode=ro", uri=True)
+    from .ledger import open_evidence, native_eligible_molecules
+    db = open_evidence(config)
     inter_reads, inter_events, inter_by_source, inter_rows = interchromosomal_reads(
         db, root / 'trans_splicing/classification/joint_classification.tsv.gz')
-    eligible_reads = {(sid, _core(m)) for sid, m in db.execute(
-        "SELECT source_id, molecule_id FROM reads WHERE legacy_status='native_eligible'")}
+    eligible_reads = {(sid, _core(m)) for sid, m in native_eligible_molecules(config, db)}
     split = circ_reads | inter_reads
     split_in = split & eligible_reads
 

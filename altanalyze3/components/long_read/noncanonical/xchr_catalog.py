@@ -1,7 +1,8 @@
 """Native cross-chromosome catalog, ordered-segment translation and quantification.
 
 The validated stage-3/4 profile is WTA, minimum total 3, structure-coordinate cache
- disabled for multi-locus geometry. Full raw matrices and the complete source roster
+ disabled for multi-locus geometry. The minimum total is the optional manifest key
+ trans_splicing_min_total (manifest.trans_splicing_min_total; default 3). Full raw matrices and the complete source roster
 remain available when the native catalog/annotated-cell view has no contribution.
 """
 import argparse
@@ -9,7 +10,7 @@ import gzip
 import json
 import os
 from pathlib import Path
-from .manifest import load_config,write_tsv,atomic_json,receipt,verify_receipt
+from .manifest import load_config,write_tsv,atomic_json,receipt,verify_receipt,trans_splicing_min_total
 
 
 def run(config):
@@ -19,6 +20,7 @@ def run(config):
     import anndata as ad
     root=Path(config['output'])/'trans_splicing';done=root/'CATALOG_COMPLETE.json'
     if done.exists():return verify_receipt(done,config)
+    min_total=trans_splicing_min_total(config)
     rows=[];status=[];products=[]
     for source in config['sources']:
         sid=source['source_id'];folder=root/'samples'/sid
@@ -42,7 +44,7 @@ def run(config):
     if rows:
         with working_directory(root):
             A.build_isoform_catalog(str(metadata),config['exon_model'],config['reference_gff'],config['genome'],
-                                    collapse_method='wta',force_recollapse=True,min_total=3)
+                                    collapse_method='wta',force_recollapse=True,min_total=min_total)
             catalog=root/'gff-output/FINAL_isoform_catalog.tsv'
             if not catalog.exists():catalog=Path(str(catalog)+'.gz')
             opener=gzip.open if catalog.suffix=='.gz' else open
@@ -61,12 +63,12 @@ def run(config):
             else:
                 for row in status:
                     if row['native_quant_status']=='pending':row['native_quant_status']='native_min_total_catalog_empty_raw_matrix_retained'
-        atomic_json(root/'STAGE3_COMPLETE.json',dict(catalog_rows=catalog_rows,min_total=3,libraries_in_collapse=len(rows),libraries_without_cross_chromosome_molecules=[r['source_id'] for r in status if r['raw_molecules']==0]))
+        atomic_json(root/'STAGE3_COMPLETE.json',dict(catalog_rows=catalog_rows,min_total=min_total,libraries_in_collapse=len(rows),libraries_without_cross_chromosome_molecules=[r['source_id'] for r in status if r['raw_molecules']==0]))
         atomic_json(root/'STAGE4_COMPLETE.json',dict(per_library={r['source_id']:r for r in status},libraries=len(status)))
         products.extend(p for p in (root/'gff-output').rglob('*') if p.is_file())
         products.extend([root/'STAGE3_COMPLETE.json',root/'STAGE4_COMPLETE.json'])
     atomic_json(root/'CATALOG_SOURCE_STATUS.json',dict(sources=status,catalog_rows=catalog_rows,
-        parameters=dict(collapse_method='wta',min_total=3,structure_coordinate_cache=False),
+        parameters=dict(collapse_method='wta',min_total=min_total,structure_coordinate_cache=False),
         scope='native catalog threshold and annotated-cell view; every raw source/cell/query remains in evidence'))
     products += [metadata,root/'CATALOG_SOURCE_STATUS.json']
     products += [p for p in (root/'samples').rglob('*') if p.is_file() and ('-isoform' in p.name or p.name=='transcript_associations.txt.gz')]

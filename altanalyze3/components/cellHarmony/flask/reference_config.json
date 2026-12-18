@@ -31,10 +31,10 @@
        "log_base": "e"
       },
       "lipids": {
-       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_native_log2_20261005_bundle.pkl",
-       "expression_scale": "native_relative_log2",
+       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_CPM_lipid_share_v1_3_20261203_bundle.pkl",
+       "expression_scale": "log2p1",
        "log_base": "2",
-       "log_pseudocount": 0
+       "log_pseudocount": 1
       }
      }
     },
@@ -67,10 +67,10 @@
        "log_base": "e"
       },
       "lipids": {
-       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_native_log2_20261005_bundle.pkl",
-       "expression_scale": "native_relative_log2",
+       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_CPM_lipid_share_v1_3_20261203_bundle.pkl",
+       "expression_scale": "log2p1",
        "log_base": "2",
-       "log_pseudocount": 0
+       "log_pseudocount": 1
       }
      }
     },
@@ -146,10 +146,10 @@
        "log_base": "e"
       },
       "lipids": {
-       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_native_log2_20261005_bundle.pkl",
-       "expression_scale": "native_relative_log2",
+       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_CPM_lipid_share_v1_3_20261203_bundle.pkl",
+       "expression_scale": "log2p1",
        "log_base": "2",
-       "log_pseudocount": 0
+       "log_pseudocount": 1
       }
      }
     },
@@ -182,10 +182,10 @@
        "log_base": "e"
       },
       "lipids": {
-       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_native_log2_20261005_bundle.pkl",
-       "expression_scale": "native_relative_log2",
+       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_CPM_lipid_share_v1_3_20261203_bundle.pkl",
+       "expression_scale": "log2p1",
        "log_base": "2",
-       "log_pseudocount": 0
+       "log_pseudocount": 1
       }
      }
     },
@@ -218,10 +218,10 @@
        "log_base": "e"
       },
       "lipids": {
-       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_native_log2_20261005_bundle.pkl",
-       "expression_scale": "native_relative_log2",
+       "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_CPM_lipid_share_v1_3_20261203_bundle.pkl",
+       "expression_scale": "log2p1",
        "log_base": "2",
-       "log_pseudocount": 0
+       "log_pseudocount": 1
       }
      }
     }

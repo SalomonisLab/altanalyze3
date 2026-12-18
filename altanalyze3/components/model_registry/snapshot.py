@@ -29,6 +29,11 @@ def build_catalog(observed_on):
         if not path:
             raise ValueError(f"Cannot resolve a static API default in {api_path}")
         selections.append((component, path, "altanalyze3", "api-default"))
+        if component == "rna2lipid":
+            bulk = api_selection((PACKAGE_ROOT / api_path).read_text(), api_path, read_source,
+                                 default_name="BULK_EVALUATION_BUNDLE_PATH")
+            if bulk:
+                selections.append((component, bulk, "altanalyze3-internal-evaluation", "bulk-CPM"))
     for species in config["species"]:
         for ref in species["references"]:
             for modality, cfg in ref.get("impute_config", {}).items():
@@ -44,20 +49,23 @@ def build_catalog(observed_on):
             selections.append(("fastComm", artifacts, "altanalyze3/scALABLE", species))
     models = {}
     defaults = []
+    evaluation_objects = []
     for component, path, application, context in selections:
         paths = path if isinstance(path, dict) else {"bundle": PACKAGE_ROOT / path}
         identity = describe_model(component, paths, catalog_path=Path('/nonexistent-catalog'))
         mid = identity["model_version_id"]
         identity.pop("registry_status", None)
         models[mid] = {**identity, "name": ", ".join(p.name for p in paths.values()),
-                       "status": "observed-default", "trained_at": None,
+                       "status": "internal-evaluation" if application == "altanalyze3-internal-evaluation" else "observed-default", "trained_at": None,
                        "training_provenance_status": "not-certified-by-registry",
                        "artifact_paths": {r: p.relative_to(PACKAGE_ROOT).as_posix() for r, p in paths.items()}}
-        defaults.append({"application": application, "context": context, "component": component,
+        selection = {"application": application, "context": context, "component": component,
                          "model_version_id": mid, "observed_on": observed_on,
                          "source": "working-tree configuration", "effective_from": None,
-                         "effective_until": None})
+                         "effective_until": None}
+        (evaluation_objects if application == "altanalyze3-internal-evaluation" else defaults).append(selection)
     catalog = {"schema_version": "1.0", "models": list(models.values()), "defaults": defaults,
+               "evaluation_objects": evaluation_objects,
                "application_methods": {name: describe_application(name) for name in
                                        ("scALABLE", "scALABLE-discover", "scALABLE-viewer")}}
     return catalog
@@ -80,6 +88,8 @@ def merge_catalog(previous, current):
         if new_version not in versions:
             versions.append(new_version)
         merged = {**old, **record, "inference_versions": versions}
+        if record.get('trained_at') is None and old.get('trained_at') is not None:
+            merged['trained_at'] = old['trained_at']
         if "artifacts" in record:
             merged["artifacts"] = {}
             for role, artifact in record["artifacts"].items():

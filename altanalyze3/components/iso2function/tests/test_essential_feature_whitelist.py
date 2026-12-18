@@ -246,7 +246,7 @@ def test_row_folded_into_a_b_bar_stays_unplaced_on_a_whatever_the_partner():
                    _dbd('other', '', '', 8 if b_has_it else '', 20 if b_has_it else '', 'unplaced_annotation', 'P2')]
         audit = {f['feature_id']: dict(display_role='displayed_without_A_coordinate' if f['A_start'] == '' else 'displayed') for f in display}
         final = pf._coalesce_same_essential_class(display, audit)
-        for i, f in enumerate(final, 1): f['display_id'] = 'F' + str(i)
+        for i, f in enumerate(final, 1): f['display_id'] = 'annotation_' + str(i)
         return dict(pair=dict(gene_symbol='G', isoform_A='A', isoform_B=partner), features=final), audit
     folded, audit_folded = plan('B1', True)
     unfolded, _ = plan('B2', False)

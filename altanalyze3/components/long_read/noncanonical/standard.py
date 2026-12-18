@@ -50,9 +50,7 @@ def run_standard(config, view='compatibility'):
     with working_directory(out):
         samples=A.import_metadata(str(meta),include_hashed_samples=True)
         if view=='compatibility':
-            for uid,libs in samples.items():
-                A.export_sample_junctions(libs,config['exon_model'],bars,uid=uid)
-                A.export_sample_gene(libs,bars,uid=uid)
+            for_each_uid(config,samples,_export_junctions_and_genes,config['exon_model'],bars)
             A.combine_junctions(str(meta),[config['barcode_clusters']],config['exon_model'])
             A.build_isoform_catalog(str(meta),config['exon_model'],config['reference_gff'],config['genome'],
                 collapse_method=parameters['collapse_method'],min_total=parameters['min_total'],
@@ -62,7 +60,9 @@ def run_standard(config, view='compatibility'):
             legacy=root/'compatibility'
             for p in legacy.iterdir():
                 if p.name=='gff-output':
-                    if not (out/p.name).exists():shutil.copytree(p,out/p.name)
+                    if not (out/p.name).exists():
+                        if config.get('link_integrated_catalog'):link_catalog(p,out/p.name)
+                        else:shutil.copytree(p,out/p.name)
                 elif p.name.startswith(('junction_combined_','psi_combined_','gene_combined_')):
                     target=out/p.name
                     if not target.exists():target.symlink_to(p,target_is_directory=p.is_dir())
@@ -74,9 +74,11 @@ def run_standard(config, view='compatibility'):
                         if not (dest/p.name).exists():(dest/p.name).symlink_to(p,target_is_directory=p.is_dir())
         if view!='compatibility':
             bind_derived_catalog(config,out,root/'compatibility')
-        for uid,libs in samples.items():
-            A.export_sample_isoform(libs,str(out/'gff-output'),bars,uid=uid,
-                                    collapse_method=parameters['collapse_method'],compute_cpm=True)
+        guard=catalog_snapshot(root/'compatibility/gff-output') if view!='compatibility' and config.get('link_integrated_catalog') else None
+        for_each_uid(config,samples,A.export_sample_isoform,str(out/'gff-output'),bars,
+                     collapse_method=parameters['collapse_method'],compute_cpm=True)
+        if guard is not None:
+            verify_regenerated(root/'compatibility/gff-output',out/'gff-output')
         A.combine_isoforms(str(meta),[config['barcode_clusters']])
         if 'gene' in parameters['analyses'] and view=='compatibility':
             A.combine_genes(str(meta),[config['barcode_clusters']])
@@ -87,8 +89,98 @@ def run_standard(config, view='compatibility'):
         if parameters['conditions']:
             C.compute_differentials(samples,parameters['conditions'],order,config['gene_symbols'],
                                     analyses=parameters['analyses'],method=parameters['method'])
+    if guard is not None:
+        verify_catalog_unchanged(root/'compatibility/gff-output',guard)
     outputs=[p for p in out.rglob('*') if p.is_file() and not p.name.endswith('.log') and p.name!='STANDARD_COMPLETE.json']
     receipt(done,config,{},outputs,status='COMPLETE',assignment_view=view,standard_parameters=parameters)
+
+
+_UID_TASK=None
+
+
+def _run_uid(item):
+    function,args,kwargs=_UID_TASK
+    uid,libs=item
+    function(libs,*args,uid=uid,**kwargs)
+    return uid
+
+
+def _export_junctions_and_genes(libs,exon_model,bars,uid=None):
+    from altanalyze3.components.long_read import isoform_automate as A
+    A.export_sample_junctions(libs,exon_model,bars,uid=uid)
+    A.export_sample_gene(libs,bars,uid=uid)
+
+
+def for_each_uid(config,samples,function,*args,**kwargs):
+    """Run one native per-sample function for every uid.
+
+    standard_workers > 1 runs the uids as independent forked processes, the same
+    per-uid fan-out the native sclr commands perform as one job per sample; each
+    function call is unchanged. A failure in any uid raises here.
+    """
+    global _UID_TASK
+    items=list(samples.items())
+    workers=int(config.get('standard_workers',1) or 1)
+    if workers<=1 or len(items)<=1:
+        for uid,libs in items:function(libs,*args,uid=uid,**kwargs)
+        return
+    import multiprocessing
+    _UID_TASK=(function,args,kwargs)
+    try:
+        with multiprocessing.get_context('fork').Pool(min(workers,len(items)),maxtasksperchild=1) as pool:
+            done=sorted(pool.imap_unordered(_run_uid,items))
+    finally:
+        _UID_TASK=None
+    if done!=sorted(uid for uid,_ in items):raise ValueError('Per-sample fan-out did not complete every uid')
+
+
+# Files the integrated view rewrites; every other catalog file is bound read-only.
+CATALOG_COPIED=('intronic_evidence_manifest.json',)
+CATALOG_REGENERATED=('tier1',)
+
+
+def link_catalog(source,target):
+    """Bind the compatibility catalog into the integrated view without copying it.
+
+    Real directories, one symlink per file. The manifest that bind_derived_catalog
+    rewrites is copied; the per-sample tier1 outputs that the integrated re-key
+    writes start empty so no write can reach the compatibility files.
+    """
+    source=Path(source).resolve();target=Path(target)
+    target.mkdir(parents=True)
+    for path in sorted(source.rglob('*')):
+        rel=path.relative_to(source)
+        if rel.parts[0] in CATALOG_REGENERATED:
+            if path.is_dir() and len(rel.parts)==1:(target/rel).mkdir(exist_ok=True)
+            continue
+        if path.is_dir():
+            (target/rel).mkdir(parents=True,exist_ok=True)
+        elif rel.as_posix() in CATALOG_COPIED:
+            shutil.copy2(path,target/rel)
+        else:
+            (target/rel).parent.mkdir(parents=True,exist_ok=True)
+            (target/rel).symlink_to(path)
+
+
+def catalog_snapshot(folder):
+    folder=Path(folder)
+    return {p.relative_to(folder).as_posix():(p.stat().st_size,p.stat().st_mtime_ns) for p in folder.rglob('*') if p.is_file()}
+
+
+def verify_catalog_unchanged(folder,before):
+    after=catalog_snapshot(folder)
+    if after!=before:
+        changed=sorted(k for k in before.keys()|after.keys() if before.get(k)!=after.get(k))
+        raise ValueError('Integrated view changed compatibility catalog files: '+', '.join(changed[:20]))
+
+
+def verify_regenerated(source,target):
+    """Every per-sample tier1 output of the compatibility view exists again in the integrated view."""
+    for name in CATALOG_REGENERATED:
+        expected={p.name for p in (Path(source)/name).glob('*') if p.is_file()} if (Path(source)/name).is_dir() else set()
+        produced={p.name for p in (Path(target)/name).glob('*') if p.is_file() and not p.is_symlink()}
+        if not expected<=produced:
+            raise ValueError(f'Integrated view did not regenerate {name}: '+', '.join(sorted(expected-produced)[:20]))
 
 
 def bind_derived_catalog(config,out,legacy):

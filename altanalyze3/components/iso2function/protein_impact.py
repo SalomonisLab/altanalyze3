@@ -83,6 +83,16 @@ def partner_genes(row):
     return [g.strip() for g in str(row.get("partner_ensg") or "").split(";") if g.strip()]
 
 
+def pair_anchor(row):
+    """Optional pair_anchor column: 1 makes this model side A of every pair it joins.
+
+    A figure that compares one event against several comparators needs the event on the same side of
+    every pair, so that each of its drawings is computed the same way. Without the column (or empty),
+    orientation stays longest protein A, ties by native ID.
+    """
+    return str(row.get("pair_anchor") or "") == "1"
+
+
 def native_models(source, roster_path):
     contract = json.loads(Path(roster_path).read_text())
     if sha(source) != contract["source_table_sha256"]:
@@ -113,6 +123,17 @@ def native_models(source, roster_path):
         symbols = [s.strip() for s in str(r.get("partner_gene_symbol") or "").split(";") if s.strip()]
         if symbols and len(symbols) != len(partners):
             raise ValueError("partner_gene_symbol must align with partner_ensg: " + r["isoform_id"])
+        if str(r.get("pair_anchor") or "") not in ("", "1"):
+            raise ValueError("pair_anchor must be 1 or empty: " + r["isoform_id"])
+        # Optional carried_ensg (2026-12-10): the genes whose sequence the model itself carries. partner_ensg groups the
+        # models of one multi-gene event, so a single-gene comparator lists the partner too; carried_ensg tells
+        # protein-impact-plots not to place a partner gene's feature on a model that carries none of that gene.
+        carried = [g.strip() for g in str(r.get("carried_ensg") or "").split(";") if g.strip()]
+        if carried and (r["ensg"] not in carried or not set(carried) <= {r["ensg"], *partners} or len(carried) != len(set(carried))):
+            raise ValueError("carried_ensg must hold ensg and only partner_ensg genes: " + r["isoform_id"])
+    anchors = Counter(r["gene_symbol"] for r in rows if pair_anchor(r))
+    if any(n > 1 for n in anchors.values()):
+        raise ValueError("More than one pair_anchor for a gene: " + repr(sorted(g for g, n in anchors.items() if n > 1)))
     audit = [dict(gene_symbol=k[0], isoform_id=k[1],
                   scope="required" if k in set(required) else "outside_independently_defined_roster") for k in keys]
     return rows, audit
@@ -151,7 +172,8 @@ def native_genomic_models(directory, coding_file, models):
     fa = Path(directory) / "protein_sequences.fasta.gz"
     verified = set()
     for name, gene, seq in iter_literal_proteins(fa, set(needed)):
-        if name in verified or gene != needed[name]["ensg"] or seq != needed[name]["protein_sequence"]:
+        if (name in verified or gene not in {needed[name]["ensg"], *partner_genes(needed[name])}
+                or seq != needed[name]["protein_sequence"]):
             raise ValueError("Native protein FASTA identity/sequence differs: " + name)
         verified.add(name)
     if verified != needed.keys():
@@ -184,10 +206,27 @@ def native_genomic_models(directory, coding_file, models):
                 coding[tid] = r
     if exons.keys() != needed.keys() or coding.keys() != needed.keys():
         raise ValueError("Incomplete required native GFF/CDS roster")
+    # A multi-gene model may be registered under a dedicated read-through gene (Ensembl gives annotated
+    # read-through transcripts their own gene ID). Such a gene is accepted only when its exons overlap the
+    # locus of the model's own gene and of every partner gene on the same chromosome and strand.
+    outside = {}
+    for tid, r in needed.items():
+        if partner_genes(r) and len(genes[tid]) == 1:
+            extra = (genes[tid] | {coding[tid]["Gene ID"].split(".")[0]}) - {r["ensg"], *partner_genes(r)}
+            if len(extra) == 1:
+                outside[tid] = next(iter(extra))
+    readthrough = {}
+    if outside:
+        spans = gene_spans(gff, {g for t, x in outside.items() for g in {x, needed[t]["ensg"], *partner_genes(needed[t])}})
+        readthrough = {t: x for t, x in outside.items() if spans_all(spans, x, {needed[t]["ensg"], *partner_genes(needed[t])})}
     blocks, audit = {}, []
     for tid, r in needed.items():
         c = coding[tid]
-        if genes[tid] != {r["ensg"]} or c["Gene ID"].split(".")[0] != r["ensg"]:
+        # The GFF and coding_regions.txt may register a multi-gene (trans-spliced or read-through) model under
+        # one of its partner_ensg genes, or under a read-through gene spanning all of them (above); any other
+        # gene is a mismatch.
+        allowed = {r["ensg"], *partner_genes(r)} | ({readthrough[tid]} if tid in readthrough else set())
+        if len(genes[tid]) != 1 or not genes[tid] <= allowed or c["Gene ID"].split(".")[0] not in allowed:
             raise ValueError("Native coding gene mismatch: " + tid)
         blocks[tid] = di.coding_blocks(exons[tid], int(c["CDS Genomic Min"]), int(c["CDS Genomic Max"]))
         audit.append(dict(gene_symbol=r["gene_symbol"], isoform_id=tid,
@@ -197,7 +236,47 @@ def native_genomic_models(directory, coding_file, models):
                           cds_nt=len(r["cds_sequence"]), genomic_cds_nt=sum(b-a+1 for a,b in blocks[tid]),
                           native_exon_count=len(exons[tid]),
                           length_agrees=int(c["Protein Length"]) == len(r["protein_sequence"]) == int(r["protein_length"])))
+    if readthrough:
+        # Carried to protein-exon-map, which looks the model up under this gene. Absent when no model needed it.
+        for row in audit:
+            row["readthrough_gene"] = readthrough.get(row["isoform_id"], "")
     return blocks, audit, [fa, gff, Path(coding_file)]
+
+
+def gene_spans(gff, wanted):
+    """(chrom, strand, min, max) of every exon of each wanted gene; None when a gene's exons mix loci."""
+    spans = {}
+    with op(gff) as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 9 or p[2] != "exon":
+                continue
+            gm = re.search(r'gene_id[ =]"?([^";]+)', p[8])
+            g = gm[1].split(".")[0] if gm else ""
+            if g not in wanted:
+                continue
+            lo, hi = int(p[3]), int(p[4])
+            if g in spans and spans[g] is not None and spans[g][:2] != (p[0], p[6]):
+                spans[g] = None
+            elif g not in spans:
+                spans[g] = (p[0], p[6], lo, hi)
+            elif spans[g] is not None:
+                spans[g] = (p[0], p[6], min(spans[g][2], lo), max(spans[g][3], hi))
+    return spans
+
+
+def spans_all(spans, gene, others):
+    """True when gene's exon span overlaps every gene in others on the same chromosome and strand."""
+    s = spans.get(gene)
+    if not s:
+        return False
+    for g in others:
+        o = spans.get(g)
+        if not o or o[:2] != s[:2] or o[3] < s[2] or o[2] > s[3]:
+            return False
+    return True
 
 
 def builtin_features(resources, models):
@@ -312,6 +391,21 @@ def supplemental_features(resources, models):
     return rows, seqs
 
 
+BLOSUM62_ALPHABET = frozenset("ARNDCQEGHILKMFPSTWYVBZX*")
+
+
+def alignable(seq):
+    """Score residues outside the BLOSUM62 alphabet as X for alignment only.
+
+    BLOSUM62 has no selenocysteine (U) or pyrrolysine (O), so an Ensembl selenoprotein reference
+    (e.g. SELENOH ENSP00000373509, U at residue 44) cannot be aligned as written. The replacement is one
+    letter for one letter, so every index of the mapping still refers to the original sequences, and
+    sequence-presence checks keep using the original letters. A sequence inside the alphabet is returned
+    unchanged, so its alignment is unchanged.
+    """
+    return seq if set(seq) <= BLOSUM62_ALPHABET else "".join(c if c in BLOSUM62_ALPHABET else "X" for c in seq)
+
+
 def project_instance(feature, protein, mapping=None):
     """Do not turn a failed reference lookup or invalid interval into a lost domain."""
     ref = feature["reference_sequence"]
@@ -325,7 +419,7 @@ def project_instance(feature, protein, mapping=None):
         return dict(status="invalid_reference_interval", sequence_present="", legacy_sequence_present="")
     if feature.get("coordinate_modifier", "EXACT/EXACT") != "EXACT/EXACT":
         return dict(status="uncertain_reference_interval", sequence_present="", legacy_sequence_present="")
-    mapping = mapping if mapping is not None else align_mapping(ref, protein)
+    mapping = mapping if mapping is not None else align_mapping(alignable(ref), alignable(protein))
     p = project_feature(ref, protein, a, b, mapping)
     frag = di.legacy_feature_fragment(ref, a, b)
     p.update(sequence_present=di.feature_sequence_present(ref[a-1:b], protein),
@@ -445,7 +539,7 @@ def run_protein_impact(args):
                 continue
             key = f["reference_sequence"], m["protein_sequence"]
             if key[0] and key not in cache:
-                cache[key] = align_mapping(*key)
+                cache[key] = align_mapping(alignable(key[0]), alignable(key[1]))
             p = project_instance(f, m["protein_sequence"], cache.get(key))
             d = f.get("domain")
             coverage = di.domain_coverage(blocks[m["isoform_id"]], d) if blocks and d and d.intervals else ""
@@ -460,8 +554,8 @@ def run_protein_impact(args):
     for m in models:
         by_gene[m["gene_symbol"]].append(m)
     for gene, members in by_gene.items():
-        # Explicit deterministic orientation: longest protein A, ties by native ID.
-        members = sorted(members, key=lambda r: (-len(r["protein_sequence"]), r["isoform_id"]))
+        # Explicit deterministic orientation: a pair_anchor model first, then longest protein A, ties by native ID.
+        members = sorted(members, key=lambda r: (not pair_anchor(r), -len(r["protein_sequence"]), r["isoform_id"]))
         for a, b in itertools.combinations(members, 2):
             calls = Counter()
             for f in features + supplemental:
@@ -506,6 +600,8 @@ def run_protein_impact(args):
         if any(group_partners.values()):
             # Carried to protein-exon-map, which labels partner-gene coding exons. Absent for single-gene runs.
             audit[-1].update(partner_ensg=";".join(partner_genes(r)), partner_gene_symbol=r.get("partner_gene_symbol") or "")
+            if any(m.get("carried_ensg") for m in models):
+                audit[-1].update(carried_ensg=r.get("carried_ensg") or "")
     regression = []
     if args.prior_feature_audit:
         inputs.append(Path(args.prior_feature_audit))

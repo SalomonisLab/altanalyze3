@@ -6,7 +6,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from altanalyze3.components.bam.clonal_inference.detection_plotting import require_arial
+from altanalyze3.components.bam.isophylo.detection_plotting import require_arial
 
 def render(inputs, output, config=None):
     I = Path(inputs)

@@ -1,5 +1,10 @@
-"""Multi-event clone inference with complete-roster and numerical integrity checks.
+"""Backward-compatible import path for IsoPhylo.
 
-Methods are experimental until validated for the supplied assay and call sources.
+New code should import altanalyze3.components.bam.isophylo.
 """
-__version__ = '0.1.0'
+from pathlib import Path
+from .. import isophylo as _isophylo
+from ..isophylo import __version__, __software_name__
+
+# Resolve historical submodule imports against the canonical implementation.
+__path__ = [str(Path(__file__).parent), *_isophylo.__path__]

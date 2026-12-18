@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Per-read allele at known SNVs in long-read BAMs, keyed by the ISV molecule id.
+"""Per-read allele at known SNVs and simple indels in long-read BAMs, keyed by the ISV molecule id.
 
 Each read that aligns across a listed site gets one allele call. The call is the base the read carries
 there, or the reason it carries none: the read splices over the site, deletes it, or stops before it.
 Library counts and a binomial genotype call are written beside the per-read table.
 
-Base calls reuse the validated reference-free genotyper ``variant_scan.base_and_class_at``. The read
+SNV base calls reuse the validated reference-free genotyper ``variant_scan.base_and_class_at``. A simple
+indel (VCF style: REF and ALT share the anchor base, one of them is that base alone) is called with
+``snp.read_sites.classify_indel``, the rule the allelic tests count with: ALT when the read carries an
+indel of the same type and length within +/- ``--indel_window`` bases, OTHER for any other indel there,
+REF when the read is aligned on both sides of the event. The base column holds REF or ALT as written
+in the variant for those reads and is empty otherwise. The read
 filter is the one ``variant_scan.scan_snv`` applies: skip unmapped reads, reads under ``--min_mapq`` and
 reads without a CIGAR. Secondary and supplementary alignments are flagged, not dropped.
 
@@ -59,15 +64,24 @@ COUNT_FIELDS = ["variant_id", "chrom", "pos", "ref", "alt", "uid", "bam", "reads
 
 
 def parse_variant(text):
-    """'rs1859788:chr7:100374211:A:G' -> dict(id, chrom, pos, ref, alt)."""
+    """'rs1859788:chr7:100374211:A:G' -> dict(id, chrom, pos, ref, alt, vtype). vtype is SNV, INS or DEL.
+    An indel must be a simple VCF indel: REF and ALT share the first (anchor) base and one of them is that
+    base alone, e.g. T:TC (insertion of C after T) or TC:T (deletion of C)."""
     parts = str(text).strip().split(":")
     if len(parts) != 5:
         raise ValueError("--variant expects ID:CHROM:POS:REF:ALT, got {!r}".format(text))
     vid, chrom, pos, ref, alt = parts
     ref, alt = ref.upper(), alt.upper()
-    if len(ref) != 1 or len(alt) != 1 or ref not in "ACGT" or alt not in "ACGT" or ref == alt:
-        raise ValueError("only single-base REF/ALT SNVs are supported, got {!r}".format(text))
-    return dict(id=vid, chrom=chrom, pos=int(pos), ref=ref, alt=alt)
+    if not ref or not alt or set(ref + alt) - set("ACGT") or ref == alt:
+        raise ValueError("REF and ALT must be different A/C/G/T strings, got {!r}".format(text))
+    if len(ref) == 1 and len(alt) == 1:
+        vtype = "SNV"
+    elif min(len(ref), len(alt)) == 1 and ref[0] == alt[0]:
+        vtype = "INS" if len(alt) > len(ref) else "DEL"
+    else:
+        raise ValueError("only SNVs and simple indels (shared anchor base, one allele of length 1) are "
+                         "supported, got {!r}".format(text))
+    return dict(id=vid, chrom=chrom, pos=int(pos), ref=ref, alt=alt, vtype=vtype)
 
 
 def load_variants(args):
@@ -145,8 +159,16 @@ def site_state(read, pos0):
     return "NOT_SPANNED"
 
 
-def classify(read, variant):
-    """(base, allele_class, cigar_op) of one read at one variant."""
+def classify(read, variant, indel_window=5):
+    """(base, allele_class, cigar_op) of one read at one variant. A variant dict without vtype is an SNV."""
+    if variant.get("vtype", "SNV") in ("INS", "DEL"):
+        try:
+            from altanalyze3.components.snp.read_sites import classify_indel
+        except ImportError:  # run as a plain script: snp/ beside bam/
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "snp"))
+            from read_sites import classify_indel
+        cls = classify_indel(read, variant, indel_window)
+        return {"REF": variant["ref"], "ALT": variant["alt"]}.get(cls, ""), cls, ""
     pos0 = variant["pos"] - 1
     base, op = base_and_class_at(read, pos0)
     if base is not None:
@@ -181,7 +203,7 @@ def genotype_call(n_ref, n_alt, error_rate):
 
 def scan_sample(job):
     """Every read at every variant in one BAM. Returns (uid, rows)."""
-    uid, bam_path, variants, region, min_mapq = job
+    uid, bam_path, variants, region, min_mapq, indel_window = job
     rows = []
     with pysam.AlignmentFile(bam_path, "rb") as bam:
         for v in variants:
@@ -196,7 +218,7 @@ def scan_sample(job):
                 if read.is_unmapped or read.mapping_quality < min_mapq or read.cigartuples is None:
                     continue
                 if read.reference_end is not None and read.reference_start <= pos0 < read.reference_end:
-                    base, cls, op = classify(read, v)
+                    base, cls, op = classify(read, v, indel_window)
                 else:
                     base, cls, op = "", "NOT_SPANNED", ""
                 bc = get_bc(read) or ""
@@ -251,6 +273,9 @@ def build_arg_parser():
                          "NOT_SPANNED, so a molecule that never reaches the site is told apart from a missing one")
     ap.add_argument("--min_mapq", type=int, default=20, help="minimum MAPQ (default 20, as variant_scan)")
     ap.add_argument("--error_rate", type=float, default=0.01, help="per-read base error for the genotype likelihood")
+    ap.add_argument("--indel_window", type=int, default=5,
+                    help="indels only: an indel of the same type and length within +/- this many bases is ALT "
+                         "(default 5, as variant_scan.scan_indel and snp.read_sites)")
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--isv_molecules", default=None,
                     help="isv_web_remote --export_molecules TSV for a gene inside --region. Checks the BAM pairing: "
@@ -300,12 +325,13 @@ def main(argv=None):
         contig = v["chrom"] if v["chrom"] in fa.references else v["chrom"].replace("chr", "", 1)
         if contig not in fa.references:
             raise ValueError("FASTA has no contig {} for {}".format(v["chrom"], v["id"]))
-        base = fa.fetch(contig, v["pos"] - 1, v["pos"]).upper()
+        base = fa.fetch(contig, v["pos"] - 1, v["pos"] - 1 + len(v["ref"])).upper()
         if base != v["ref"]:
             raise ValueError("{}: FASTA base {} at {}:{} differs from REF {}".format(v["id"], base, v["chrom"], v["pos"], v["ref"]))
-        print("[read_alleles] {} {}:{} REF {} ALT {} (FASTA base {})".format(v["id"], v["chrom"], v["pos"], v["ref"], v["alt"], base), flush=True)
+        print("[read_alleles] {} {}:{} REF {} ALT {} {} (FASTA {})".format(v["id"], v["chrom"], v["pos"], v["ref"], v["alt"],
+                                                                         v["vtype"], base), flush=True)
     os.makedirs(os.path.join(a.out, "logs"), exist_ok=True)
-    jobs = [(uid, bam, variants, region, a.min_mapq) for uid, bam in samples]
+    jobs = [(uid, bam, variants, region, a.min_mapq, a.indel_window) for uid, bam in samples]
     if a.threads > 1:
         with Pool(a.threads) as pool:
             results = dict(pool.map(scan_sample, jobs))
@@ -345,6 +371,7 @@ def main(argv=None):
     params = dict(module="altanalyze3.components.bam.read_alleles", argv=sys.argv if argv is None else list(argv),
                   started=started, finished=datetime.datetime.now().isoformat(timespec="seconds"),
                   variants=variants, region=a.region, min_mapq=a.min_mapq, error_rate=a.error_rate,
+                  indel_window=a.indel_window,
                   samples=[dict(uid=u, bam=b) for u, b in samples], fasta=a.fasta,
                   module_sha256=_sha256(os.path.abspath(__file__)),
                   variant_scan_sha256=_sha256(sys.modules[base_and_class_at.__module__].__file__),

@@ -98,7 +98,9 @@ def reuse_embedded_modalities(matrix, outputs_dir, selected, cluster_key, meta, 
         summary = dict(info.get('summary') or {})
         prediction.uns['prediction_summary'] = summary
         prediction.uns['modality'] = modality
-        for field in ('expression_scale', 'log_base', 'log_pseudocount', 'target_encoding_complete', 'abundance_units', 'BH_policy'):
+        for field in ('expression_scale', 'log_base', 'log_pseudocount', 'target_encoding_complete', 'abundance_units', 'BH_policy',
+                      'prediction_target_scale', 'statistical_test_scale', 'feature_panel_total_normalized', 'lipid_expression_dtype', 'lipid_output_version',
+                      'normalization_target_sum', 'normalization_features'):
             if field in summary:
                 prediction.uns[field] = summary[field]
         path = outputs_dir / f'existing_{modality}.h5ad'

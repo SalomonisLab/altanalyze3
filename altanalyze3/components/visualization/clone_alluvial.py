@@ -17,7 +17,7 @@ def render(figures, output, config=None, aggregation='configured', include_unass
     O.mkdir(parents=True, exist_ok=True)
     config = json.loads(Path(config).read_text()) if config else {}
     patient = str(config.get('patient', pd.read_csv(P / 'cell_assignments.tsv.gz', sep='\t', dtype={'cell_id':str,'sample':str,'patient':str}).patient.iloc[0]))
-    from altanalyze3.components.bam.clonal_inference.detection_plotting import require_arial
+    from altanalyze3.components.bam.isophylo.detection_plotting import require_arial
     require_arial()
     plt.rcParams.update({'font.family': 'Arial', 'svg.fonttype': 'none', 'pdf.fonttype': 42})
     a = pd.read_csv(P / 'cell_assignments.tsv.gz', sep='\t', dtype={'cell_id':str,'sample':str,'patient':str})

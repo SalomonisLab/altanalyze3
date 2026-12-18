@@ -137,3 +137,26 @@ object and every prediction summary. Use stable artifact roles such as `bundle`,
 Use `write_provenance` for table exports and preserve summaries in H5AD `uns`.
 Extend the snapshot selector inventory and add loader/export tests. Runtime integration
 is required before a new community model family can become an application default.
+
+## Lung CPTT v1.2 and bulk CPM objects (2026-11-26)
+
+The two models have distinct Python classes, object records, exact artifact hashes and
+RNA input scales. CPM v1.1 remains the same immutable model/version, now restricted to
+internal bulk evaluation. CPTT v1.2 is newly fitted on log2(CP10k+1) with unchanged
+lipid targets and the pinned original ElasticNetCV procedure. See
+[model selection](../models/rna2lipid/MODEL_SELECTION.md).
+
+Exact pickles are stored in `artifacts/sha256/<digest>/`. The version card includes
+ordered 45-sample, 1303-gene and 202-lipid lists; source hashes; frozen training and
+inference code; original measured means/statistics; independent IPF evaluations
+with all threshold results; and identical-lipid comparisons. Data-source paths in
+training manifests refer to the verified source files, which are not substituted
+by model predictions. Clinical/source data access is still needed to retrain.
+
+Current selectors and `models/current.json` identify local defaults, not first
+activation dates. `deployment_events.json` records this local change and explicitly
+states no online deployment. `snapshots/` preserves prior catalog contents and
+`default_history.json` preserves earlier reconstructed Git intervals. Per-run
+`model_provenance.json` identifies what was actually used at output creation;
+missing historical run evidence must stay unknown. Model, inference and downstream
+application methods have separate hashes. No output is retroactively relabeled.

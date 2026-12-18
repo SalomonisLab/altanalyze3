@@ -758,25 +758,37 @@ def stage_protein(gene_results, kept_struct2exemplar, sample_gff_paths, outdir,
                     store_path = cand
             conn = coord_store.open_reader(store_path) if (coord_store and store_path) else None
 
+            stamp_scanned = False
             if conn is not None:
                 # FAST PATH: indexed (gene, structure) lookups; stamp exemplar id as transcript_id.
                 pairs = [(g, s) for (g, s, _mol) in keep_struct_by_sample.get(sample, [])]
                 mol_by_pair = {(g, s): keep[mol] if canonical_transcript_ids else mol
                                for (g, s, mol) in keep_struct_by_sample.get(sample, [])}
+                bare_by_pair = {(g, s): mol for (g, s, mol) in keep_struct_by_sample.get(sample, [])}
+                stored = set()
                 # collect blocks then emit grouped by chromosome (genes group naturally per chrom)
                 by_chrom = collections.defaultdict(list)
                 for g, s, chrom, block in coord_store.fetch_structures(
                         conn, pairs, transcript_id_for=lambda gg, ss: mol_by_pair[(gg, ss)]):
                     by_chrom[chrom].append(block)
+                    stored.add(bare_by_pair[(g, s)])
                 conn.close()
                 for chrom in sorted(by_chrom):
                     for block in by_chrom[chrom]:
                         out.write(block)
                         written += block.count('\n')
                         n_from_store += 1
-                continue
+                # Exemplars the store did not return fall through to the read-GFF scan below.
+                # gff_process writes no store record for a cross-chromosome molecule
+                # (process_cross_chromosome_isoform), so a trans-splicing catalog's stores are empty.
+                # Only requested pairs fall through: when the store holds every pair, output is unchanged.
+                missing = {mol for (_g, _s, mol) in keep_struct_by_sample.get(sample, [])} - stored
+                keep = {mol: ex for mol, ex in keep.items() if mol in missing}
+                if not keep:
+                    continue
+                stamp_scanned = canonical_transcript_ids
 
-            # FALLBACK: scan the sample's read GFF by transcript_id (no store available).
+            # FALLBACK: scan the sample's read GFF by transcript_id (no store, or exemplars the store lacks).
             if not path or not os.path.exists(path):
                 log(f"[protein] WARN: no raw GFF or coord store for sample {sample}; its exemplars skipped")
                 continue
@@ -798,6 +810,11 @@ def stage_protein(gene_results, kept_struct2exemplar, sample_gff_paths, outdir,
                     except Exception:
                         continue
                     if tid in keep:
+                        if stamp_scanned:
+                            # A store miss in canonical mode carries the exemplar id, as the store path does.
+                            old, new = ((f'transcript_id "{tid}"', f'transcript_id "{keep[tid]}"') if td == '"'
+                                        else (f'transcript_id={tid}', f'transcript_id={keep[tid]}'))
+                            line = line.replace(old, new, 1)
                         out.write(line)
                         written += 1
                         n_from_scan += 1
@@ -850,6 +867,9 @@ def stage_protein(gene_results, kept_struct2exemplar, sample_gff_paths, outdir,
     log(f"[protein] wrote {combined_gz} ({n_novel:,} novel exemplars "
         f"[{n_from_store:,} via coord store, {n_from_scan:,} via GFF scan] + "
         f"{len(keep_enst):,} known ENST [{n_enst_records:,} ref records]; {written:,} lines)")
+    if n_novel and written == 0:
+        raise ValueError(f'combined.gff.gz is empty for {n_novel:,} novel exemplars '
+                         f'({n_from_store:,} via coord store, {n_from_scan:,} via GFF scan)')
 
     # 3. transcript_associations for final isoforms (gene, strand, structure, exemplar, source)
     ta = os.path.join(gff_dir, 'transcript_associations.txt')

@@ -1,16 +1,33 @@
+> **2026-11-26 lipid output correction:** The supported native-target lung API now normalizes each complete 202-lipid linear prediction profile to a total of 10,000 and delivers `log2(1 + lipid CPTT)`. `output_space="model"` is an explicit internal raw-target diagnostic. This supersedes older descriptions below of unnormalized public relative abundance. Existing stored results require regeneration; the current cluster refresh is staged separately. Grouping averages per-profile lipid CPTT, and DE uses original tests on logged CPTT with folds calculated from linear CPTT means. No clipping or artificial fold pseudocount is applied.
+
 # rna2lipid
 
 `rna2lipid` predicts lipid abundances from RNA expression. The module supports
 two model architectures and one prediction interface.
 
-The complete-panel native-log2 release is packaged as
-`rna2lipid_hs_lung_native_log2_20261005_bundle.pkl`. It retains all **202 lipid
-outputs**, all **1,303 RNA inputs**, and the original lipidwise **ElasticNetCV**
-training procedure. It uses the **45 authorized non-D071 training profiles** and
-per-lipid median filling of the 25 missing native-log2 target entries. The release
-is bound to its exact validated pickle hash by `release.py` and
-`native_log2_release.json`; promotion was requested by the user on 2026-10-06.
-Activation is staged pending the historical API snapshot integrity decision.
+The standard lung single-cell model is **CPTT v1.2**, packaged as
+`rna2lipid_hs_lung_CPTT_v1_2_20261126_bundle.pkl`. AltAnalyze3 and all five
+scALABLE lung references select it. It expects **log2(CP10k + 1)** RNA and retains
+all **202 lipids**, **1,303 RNA inputs** and **45 approved non-D071 profiles**.
+The original lipid-wise ElasticNetCV trainer, settings and native-log2 lipid
+targets are unchanged. The RNA scaler and coefficients were refitted on CPTT.
+`CPTT_v1_2_release.json` and `release.py` pin the exact approved artifact.
+
+The CPM-trained v1.1 bundle, `rna2lipid_hs_lung_native_log2_20261005_bundle.pkl`,
+is a separate **internal bulk-evaluation object**, selected explicitly with
+`load_bulk_evaluation_bundle()`. scALABLE rejects that object for single-cell
+imputation. Both exact artifacts and their role records are retained in the model
+repository; v1.1 has not been renamed or overwritten.
+
+[IPF v1.2 evaluation and methods](artifacts/lung_CPTT_model_20261126/IPF_evaluation/IPF_V12_REPORT.md)
+includes all 202 lipids, original measured means/statistics, all 360 threshold
+comparisons, same-lipid comparisons and concordant/discordant lists. With provisional
+measured log2, BH <0.05 in both assays, measured fold >2 and predicted fold >1.5,
+v1.2 recapitulates 17/21 (81.0%) versus CPM v1.1 10/12 (83.3%). At predicted fold >2
+these are 15/16 (93.8%) versus 4/4 (100%). Agreement is not uniformly higher;
+more concordant lipids can accompany a larger overlap. Measured log base remains
+unconfirmed and separate log10 sensitivity is retained. This independent unmatched
+bulk comparison does not establish single-cell or patient-level abundance accuracy.
 
 The corrected outputs are **native relative log2 abundances**. Negative values
 are valid and are preserved. The linear inverse is **2**raised to the prediction,
@@ -72,14 +89,14 @@ a bundle with `models` is lipid-wise, a bundle with `model` is multi-task.
 ## The default bundle
 
 `api.DEFAULT_BUNDLE_PATH` selects
-`rna2lipid_hs_lung_native_log2_20261005_bundle.pkl`.
+`rna2lipid_hs_lung_CPTT_v1_2_20261126_bundle.pkl`.
 
 - Architecture: 202 separate ElasticNetCV models with the original training settings.
 - Inputs: 1,303 gene symbols. Outputs: all 202 production lipids in native relative log2 units.
 - Training: 45 sorted profiles from nine lung donors, five sorted populations;
   D071 exclusion is explicitly authorized. No bulk training profiles were added.
 - Target/RNA StandardScaler, Pearson ranking, top-N selection and ElasticNetCV
-  grids/CV/seeds match the established procedure. No retraining occurs on promotion.
+  grids/CV/seeds match the established procedure. v1.2 refits RNA scalers and weights on CPTT.
 - The release has no external donor-held-out validation claim. Its disease-direction
   evaluation uses the supplied independent, unmatched lung-tissue IPF lipidomics.
 
@@ -88,12 +105,12 @@ byte-for-byte as `api.PREVIOUS_BUNDLE_PATH`. Its historical validation metrics a
 constant TG(51:1) model describe that older bundle, not the promoted native-log2 one.
 The independent original baseline contract remains 50/202/1,303 for provenance.
 
-The source-confirmed [bulk unmatched IPF comparison](artifacts/bulk_IPF_CPM_harmonized_20261008/BULK_IPF_CANDIDATE_VS_PRIOR_REPORT.md)
+The historical CPM-only [bulk unmatched IPF comparison](artifacts/bulk_IPF_CPM_harmonized_20261008/BULK_IPF_CANDIDATE_VS_PRIOR_REPORT.md)
 uses **log2(CPM + 1)**, matching the training normalization established by the
 supplied script and the user’s 2026-10-08 file-identity confirmation. Both fixed
 202-lipid models receive identical 1,303-gene inputs and approved median fills.
 At BH <0.1 in both assays with no additional fold cutoff, direction agreement
-is 48/70 (68.6%) for the current model versus 23/61 (37.7%) for the prior.
+is 48/70 (68.6%) for the CPM v1.1 model versus 23/61 (37.7%) for the prior.
 On the same 41 lipids significant in the source and both models, agreement is
 26/41 versus 17/41. Abby’s top-30 source-only sign metric gives 18/30 (60%) versus
 12/30 (40%) after the established donor aggregation. The previous CP10k report
@@ -101,10 +118,10 @@ remains saved as a scale-sensitivity result.
 
 Code, training inputs, source hashes and executed fold-space verification are
 collected in [the normalization/training directory](workflows/lung_native_log2_20261008/README.md).
-The current model uses workbook **relative log2** targets; MASSIVE raw validation
+Both current model objects use workbook **relative log2** targets; MASSIVE raw validation
 and its historical partial MS1 calibration are documented separately. The
-source-confirmed CPM normalization differs from the deployed CP10k input path;
-this package/evaluation does not change that deployed path.
+CPM training representation is retained for bulk evaluation only. The standard single-cell model
+is separately fitted on CPTT and therefore matches the deployed CP10k RNA input path.
 
 The [fresh three-version bulk comparison](artifacts/bulk_IPF_three_version_comparison_20261008/BULK_IPF_THREE_VERSION_REPORT.md)
 compares Abby’s supplied model with CPM inputs, the corrected model with its
@@ -226,10 +243,10 @@ From a single-cell h5ad, per cell or averaged by an `.obs` column:
   --output <output csv>
 ```
 
-The model is linear and the prediction path is affine, so averaging per-cell
-model-scale predictions equals predicting from the group's mean expression
-vector. `predict-h5ad --groupby` retains this established API behavior. scALABLE
-pseudobulk differentials use arithmetic abundance means, described below.
+For native-log2 lung targets, `predict-h5ad --groupby` averages existing
+predictions in linear abundance space and then delivers positive logged
+expression. It does not refit or rerun the model on the group mean. Historical
+bundles retain their established API grouping behavior.
 
 ## scALABLE
 
@@ -240,16 +257,18 @@ All five human lung references declare the bundle explicitly in
 
 ```json
 "lipids": {
-  "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_native_log2_20261005_bundle.pkl",
-  "expression_scale": "native_relative_log2",
+  "bundle_path": "../../rna2lipid/rna2lipid_hs_lung_CPTT_v1_2_20261126_bundle.pkl",
+  "expression_scale": "log2p1",
   "log_base": "2",
-  "log_pseudocount": 0
+  "log_pseudocount": 1
 }
 ```
 
 A new tissue points `bundle_path` at its own bundle. You change no code. When a
 reference names no `lipids` bundle, the builder loads `api.DEFAULT_BUNDLE_PATH`,
-which is the native-log2 lung bundle.
+which is the CPTT v1.2 lung bundle. Its fitted target is native relative log2;
+the delivered expression is positive `log2(1 + abundance)`. Model and database
+activation remain held pending investigation of extreme extrapolated values.
 
 The job log records which bundle actually ran:
 
@@ -271,7 +290,8 @@ The user can choose cells or pseudobulks. Cell comparisons use individual stored
 predictions. For pseudobulks, scALABLE averages **existing linear predictions**
 within each selected sample and cell state, then restores the declared log scale.
 It does not run the model a second time or normalize to the feature-panel total.
-For the new lung lipids this is `log2(mean(2**prediction))`. The shared aggregation
+For delivered lung lipid expression `x`, this is
+`log2(1 + mean(expm1(x * ln(2))))`. The shared aggregation
 path supports verified ADT log1p encodings and linear GRN/TF scores, preserving
 signed scores. Ambiguous AML target log2 encodings stop and request the target
 preprocessing protocol; their inverse is not guessed. Existing cell sampling,
@@ -283,7 +303,8 @@ lipid inference, as previously authorized. Already declared log2 RNA is unchange
 Standalone numeric prediction calls retain their supplied-input behavior; an RNA
 scale is never inferred from value ranges. The source pickle and all coefficients
 are identical to the validated candidate. Output summaries record the actual
-model version, release, scale and RNA conversion.
+model version, release, scale, object class and RNA conversion. The immutable original API
+snapshot is verified against the original baseline hash; the updated runtime is independently release-checked.
 
 ### Downstream scale and fold contract
 
@@ -308,6 +329,19 @@ adding 1 to these means would instead report only 1.0196-fold. Plain-log targets
 use log-sum-exp for stable arithmetic means at very low baselines. Logged
 pseudobulks are restored to the source encoding after averaging existing linear
 predictions within sample/state. Sample profiles remain the pseudobulk replicates.
+
+For the CPTT lung model, native fitted values `z=log2(A)` are internal. Public
+expression `x=log2(1+A)` and its positive linear layer are stored in float64.
+Stable softplus and `expm1` operations retain tiny positive values without
+clipping, offsets to the underlying abundance, or feature-total normalization.
+Internal model-scale evaluation calls explicitly request `output_space="model"`.
+The public API default is positive logged expression. The original tests are
+performed on the decoded native fitted scale, preserving their established
+p-values and full-202-lipid BH family. Displayed group expression means follow
+the positive encoding; their difference is **not** the reported log2 fold.
+For example, abundance 0.25 to 0.50 is 2-fold. Subtracting their positive logged
+values would incorrectly produce 1.20-fold. No candidate is activated merely
+because its expression is positive or its folds are large.
 
 After the explicit user response on 2026-10-06 that the 0.1 filter should not
 exist, **all imputed modalities use their complete supplied feature panel for
@@ -341,3 +375,27 @@ twofold changes, zero means, preserved raw tests, complete-panel BH, multi-block
 disk/RAM agreement, cell and pseudobulk comparisons, and the actual local web
 GRN differential routes. See `tests/test_imputed_differential_scale.py` at the
 repository root and `validation/test_native_log2_deployment.py`.
+
+## Selecting the model object and checking installed identity
+
+```python
+from altanalyze3.components.rna2lipid import load_bundle, load_bulk_evaluation_bundle
+single_cell_model = load_bundle()                 # LungSingleCellLipidBundle; CPTT v1.2
+bulk_model = load_bulk_evaluation_bundle()          # LungBulkEvaluationLipidBundle; CPM v1.1
+```
+
+Numeric prediction matrices must already have the declared model input scale.
+scALABLE normalizes uploaded raw counts to CP10k, logs them, and converts the log
+base for lipid inference. It never rescales lipids to a panel total.
+
+`rna2lipid model-info` reports the single-cell default. `rna2lipid model-info
+--model-class bulk-evaluation` reports the internal bulk object. The local web
+endpoint `/api/meta/lung-lipid-model` reports the exact installed artifact SHA-256,
+version, input scale and object class without running imputation. Each output's
+model provenance records its actual artifact and inference-code identities.
+
+The model repository stores exact pickles under `artifacts/sha256/<hash>/`, complete
+ordered identity lists under the version card, and separate role objects under
+`objects/`. See `model_repository/models/rna2lipid/MODEL_SELECTION.md` and
+`deployment_events.json`. The 2026-11-26 update changes local defaults only; it does
+not assert an online deployment, Git commit or push.

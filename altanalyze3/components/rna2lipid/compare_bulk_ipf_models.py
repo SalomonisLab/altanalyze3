@@ -22,7 +22,7 @@ SOURCE = Path('/Users/saljh8/Downloads/Lipidomics/IPF')
 PREVIOUS = HERE / 'artifacts/IPF_candidate_validation_20261001'
 REFERENCE = HERE / 'artifacts/LungMAP_full202_native_log2_20261005'
 OUT = HERE / 'artifacts/bulk_IPF_CPM_harmonized_20261008'
-ANNOTATION = HERE.parent / 'fastCNV/resources/Hs_Ensembl_GRCh38_genes.tsv'
+ANNOTATION = HERE.parent / 'rna2cnv/resources/Hs_Ensembl_GRCh38_genes.tsv'
 GENES_TO_FILL = ['ADORA3', 'CHGA', 'FABP7', 'FFAR1', 'GGT1', 'HBG1', 'ST6GALNAC6', 'STAR']
 
 

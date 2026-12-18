@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .api import DEFAULT_BUNDLE_PATH, load_bundle
+from .api import DEFAULT_BUNDLE_PATH, BULK_EVALUATION_BUNDLE_PATH, load_bundle
 from .evaluation import run_evaluation
 from .pipeline import DEFAULT_CONFIG_PATH
 from .single_cell_benchmark import benchmark_single_cell_assignments
@@ -27,9 +27,11 @@ def _write_outputs(predictions: pd.DataFrame, output_path: Path, summary, summar
 def _add_bundle_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--bundle",
-        default=str(DEFAULT_BUNDLE_PATH),
+        default=None,
         help="Path to the scikit-learn model pickle.",
     )
+    parser.add_argument("--model-class", choices=["single-cell", "bulk-evaluation"], default="single-cell",
+                        help="Default is CPTT v1.2 single-cell; CPM is an explicit internal bulk evaluation object.")
 
 
 def _add_config_arg(parser: argparse.ArgumentParser) -> None:
@@ -177,6 +179,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if hasattr(args, "bundle") and args.bundle is None:
+        args.bundle = str(BULK_EVALUATION_BUNDLE_PATH if getattr(args, "model_class", "single-cell") == "bulk-evaluation" else DEFAULT_BUNDLE_PATH)
+    if args.command in {"predict-h5ad", "benchmark-single-cell"} and getattr(args, "model_class", "single-cell") == "bulk-evaluation":
+        parser.error("The bulk CPM object is not a single-cell model; use the CPTT single-cell default.")
 
     if args.command == "model-info":
         bundle = load_bundle(args.bundle)

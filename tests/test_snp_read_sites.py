@@ -253,3 +253,17 @@ def test_allelic_tests_end_to_end_tiers_region(world):
     log = json.load(open(os.path.join(out, "logs", "allelic_tests.parameters.json")))
     assert log["tiers"] == "high" and log["region"] == "1-300"
     assert log["het_donor_sites_selected"] == sum(log["het_selected_by_tier"].values())
+    # a finished folder refuses a second run (no mix of old and new tables)
+    with pytest.raises(SystemExit, match="new --out"):
+        allelic_tests.main(base + ["--genotypes", g, "--tiers", "high", "--region", "1-300", "--out", stats])
+    # one site per batch writes the same tables, byte for byte
+    stats1 = os.path.join(w["tmp"], "stats_batch1")
+    allelic_tests.main(base + ["--genotypes", g, "--tiers", "high", "--region", "1-300", "--batch_records", "1",
+                               "--out", stats1])
+    out1 = os.path.join(stats1, "chr7_1_300")
+    log1 = json.load(open(os.path.join(out1, "logs", "allelic_tests.parameters.json")))
+    assert log["site_batches"] == 1 and log1["site_batches"] >= 2        # the batched run used several batches
+    tables = sorted(f for f in os.listdir(out) if f.endswith(".tsv.gz"))
+    assert tables == sorted(f for f in os.listdir(out1) if f.endswith(".tsv.gz"))
+    for f in tables:
+        assert gzip.open(os.path.join(out, f)).read() == gzip.open(os.path.join(out1, f)).read(), f

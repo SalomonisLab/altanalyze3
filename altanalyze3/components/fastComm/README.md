@@ -220,3 +220,50 @@ under `components/fastComm/models/`, which is ignored by git.
 4. Add calibration models for probability-like confidence scores.
 5. Add benchmarks against perturbation recovery, spatial adjacency, receptor
    protein support, and runtime at 10k, 100k, and 1M cells.
+
+### Circular differential networks
+
+Render the exact selected ligand–receptor rows from a saved differential table:
+
+```bash
+python -m altanalyze3.components.fastComm.cli plot-network \
+  --scores selected_differential.tsv --case aged --control young --output network.pdf
+```
+
+The table contains `sender_state`, `receiver_state`, and a signed effect column (`delta_score` by default). Each pair gets the signed sum of its submitted interactions. Opposing changes can cancel. Arrow width and opacity use the same absolute-effect and display-order scaling as fastComm in cellHarmony-web. The command operates on saved results without rerunning differential tests or changing which interaction rows were selected upstream.
+
+For a saved native network payload, use `--payload network.json` in place of `--scores`. The static export preserves the payload's nodes, positions, differential colors, and edge widths, including thin shared-context connections where present.
+
+## Differential Excel output
+
+Run the existing sample-pseudobulk and cellHarmony differential commands. Each cell communication contrast writes a
+filtered Excel workbook under its DEGs folder. Use `--alpha 0.05` for native adjusted P < 0.05 or
+`--alpha 0.05 --use_rawp` for raw P < 0.05. Both statistics remain in each row. Selection reads the full
+per-receiver statistics before DEG fold-change and display filters. The summary counts matrix rows, which can
+include structural zeros. A header-only prediction sheet means no qualifying results. Existing TSVs are unchanged.
+
+The web differential job accepts `report_metric` (rawp or adjp) and `report_alpha` in its differential config
+(default adjp < 0.10). The workbook goes in the result archive. Each route retains its own test and adjustment.
+Single-sample contrasts cannot produce inferential hits. Neither route adds unscored interactions or runs new
+hypothesis tests. Install the project requirements including XlsxWriter to enable generation.
+
+## Two-cohort interaction figures
+
+The fastComm and isoComm `plot-donors` commands share the Figure 5 box plot renderer.
+The reference group appears in blue and the case group in red. Each measured donor contributes one dot.
+Boxes show medians and quartiles. Whiskers extend to the most extreme observations within 1.5 IQR of the box.
+Brackets display the supplied raw P, with one star below `--alpha` (default 0.05), ns otherwise.
+A missing test is marked unavailable. Plotting never fits a test, changes the adjustment or selects by P.
+
+```bash
+python -m altanalyze3.components.fastComm.cli plot-donors --panels panels.tsv --donors observations.tsv --output donors.pdf
+```
+
+For isoComm, substitute `altanalyze3.components.fastComm.isoComm` for the module.
+Both tables use sender, receiver, ligand and receptor as the interaction identity. The panels table has raw_p,
+young_n, aged_n, young_mean and aged_mean. The observation table has donor, group and score.
+Use `--groups REFERENCE CASE` for other cohort names and the corresponding count and mean column prefixes.
+By default every row is plotted in order, two per page. Repeat `--edge FROM TO LIGAND RECEPTOR` to specify
+a display subset. Optional `--ymax` accepts one upper limit per displayed comparison. Registered isoComm publication
+reports use the same boxes by default and retain their legacy filenames. Unpaired condition estimates have
+no donor-level interaction scores and retain their mean display.

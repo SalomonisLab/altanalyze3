@@ -177,8 +177,8 @@ def test_compact_renderer_has_two_tracks_without_caption_or_substitution_marks()
     assert not any('SHOULD NOT APPEAR' in t or 'AA change' in t or 'identical' in t for t in texts)
     assert 'G-1' in texts and 'G-2' in texts and any('(partial)' in t for t in texts)
     bars={p.get_gid():p for p in fig.axes[0].patches if p.get_gid()}
-    assert bars['feature_A_F1'].get_facecolor()==bars['feature_B_F1'].get_facecolor()
-    assert bars['feature_B_F1'].get_x()==5.5 and bars['feature_B_F1'].get_width()==5
+    assert bars['feature_A_annotation_1'].get_facecolor()==bars['feature_B_annotation_1'].get_facecolor()
+    assert bars['feature_B_annotation_1'].get_x()==5.5 and bars['feature_B_annotation_1'].get_width()==5
     assert fig.get_figheight()<4 and layout
     import matplotlib.pyplot as plt;plt.close(fig)
 
@@ -227,6 +227,18 @@ def test_tiny_coding_fragment_has_legible_rotated_inside_label():
     models['B']['coding_exons'][1]['exon_label_status']='unresolved_reference_coverage'
     with pytest.raises(ValueError,match='Unresolved AltAnalyze exon label'):
         render_compact_pair(pair,[],[],dict(A='M'*270,B='M'*135),models,'')
+    import matplotlib.pyplot as plt;plt.close('all')
+
+
+def test_long_multi_gene_exon_label_in_a_wide_block_moves_to_the_reserved_key():
+    # A 39 pt block (above the 36 pt small-block width) whose partner-prefixed label is wider than the block.
+    pair=dict(gene_symbol='G / P',isoform_A='A',isoform_B='B')
+    def block(lo,hi,label):return dict(aa_start0=lo,aa_end0=hi,color='#cc6699',exon_label=label,exon_label_status='assigned')
+    models=dict(A=dict(nmd='Not-NMD',coding_exons=[block(0,248,'E1'),block(248,270,'CCDC144CP:E12.3')]),
+                B=dict(nmd='Not-NMD',coding_exons=[block(0,270,'E1')]))
+    fig,_=render_compact_pair(pair,[],[],dict(A='M'*270,B='M'*270),models,'')
+    texts=[t.get_text() for t in fig.axes[0].texts]
+    assert any('CCDC144CP:E12.3 [248,270)' in t for t in texts)
     import matplotlib.pyplot as plt;plt.close('all')
 
 
@@ -309,7 +321,7 @@ def test_unplaced_annotation_line_does_not_overlap_native_identifier():
 
 
 def test_long_key_is_wrapped_never_replaced_by_the_running_id():
-    # Changed 2026-10-24: the key column used to fall back to the running id (F1, F2) for a long name, which
+    # Changed 2026-10-24: the key column used to fall back to the running id for a long name, which
     # Nathan rejected ("What the hell are these?"); the name is now wrapped onto more lines and stays complete.
     ref='MACDEFGHIKLMNPQRSTVWY';alt=ref[:10];f,_,events=plan(ref,alt,6,16)
     f[0]['description']='W'*18
@@ -322,3 +334,75 @@ def test_long_key_is_wrapped_never_replaced_by_the_running_id():
     assert key and '\n' in key[0]
     assert any('W'*18 in t for t in texts)
     import matplotlib.pyplot as plt;plt.close(fig)
+
+
+def test_opt_in_unannotated_coding_block_is_drawn_with_its_label():
+    pair=dict(gene_symbol='G',isoform_A='A',isoform_B='B')
+    def block(lo,hi,label='E4',status='assigned'):return dict(aa_start0=lo,aa_end0=hi,color='#cc6699',exon_label=label,exon_label_status=status)
+    models=dict(A=dict(nmd='Not-NMD',coding_exons=[block(0,270)]),
+                B=dict(nmd='Not-NMD',coding_exons=[block(0,60),block(60,135,'E5/unannotated','assigned_with_unannotated_sequence')]))
+    fig,_=render_compact_pair(pair,[],[],dict(A='M'*270,B='M'*135),models,'')
+    texts=[t.get_text() for ax in fig.axes for t in ax.texts]+[t.get_text() for t in fig.texts]
+    assert any('unannotated' in t for t in texts)
+    import matplotlib.pyplot as plt;plt.close('all')
+
+
+def _plan_with_b_coverage(reference,alternative,start,end,coverage):
+    rows=rows_for(reference,alternative,start,end)
+    rows[1]['genomic_coverage']=coverage
+    return feature_plan(dict(gene_symbol='G',isoform_A='A',isoform_B='B'),rows,dict(A=reference,B=alternative))[0][0]
+
+
+def test_feature_outside_b_genomic_span_is_absent_not_a_chance_partial():
+    # 2026-12-12 FLT3: the global alignment placed an intron-4-encoded tail on the kinase (12 aligned, 7 identical of 334
+    # residues) although the isoform covers none of the kinase's genomic span. Recorded absent on B, never drawn.
+    f=_plan_with_b_coverage('MACDEFGHIKLMNPQRSTVWY','MACDEFGHIK',6,16,'0.0')
+    assert f['status']=='absent' and f['B_native_segments']==[] and f['B_native_start']==''
+    assert f['identical_residues']==0 and f['absent_residues']==11
+    assert f['pair_projection_status']=='not_projected_genomic_span_absent_from_B' and not f['projection_disagreement']
+
+
+def test_genomic_span_veto_keeps_covered_unknown_and_intact_features():
+    for coverage in ('','0.4'):
+        f=_plan_with_b_coverage('MACDEFGHIKLMNPQRSTVWY','MACDEFGHIK',6,16,coverage)
+        assert f['status']=='partial' and f['B_native_segments']==[(6,10)]
+    f=_plan_with_b_coverage('MACDEFGHIKLMNPQRSTVWY','MACDEFGHIK',2,6,'0.0')
+    assert f['status']=='retained' and f['B_native_segments']==[(2,6)]
+
+
+def _named_rows(reference,start,end,provider,feature_id,name,description):
+    rows=[]
+    for iso in ('A','B'):
+        p=project_feature(reference,reference,start,end,align_mapping(reference,reference))
+        rows.append(dict(gene_symbol='G',isoform_id=iso,provider=provider,feature_id=feature_id,name=name,
+                         description=description,reference_protein='P',start=str(start),end=str(end),evidence='',
+                         sequence_present='True',**p))
+    return rows
+
+
+def _named_plan(rows,reference='MACDEFGHIKLMNPQRSTVWY'):
+    return feature_plan(dict(gene_symbol='G',isoform_A='A',isoform_B='B'),rows,dict(A=reference,B=reference))
+
+
+def test_clipped_ensmart_uniprot_domain_name_is_drawn_once_with_the_reviewed_label():
+    # 2026-12-12 SMN1: EnsMart100 stores the Tudor domain as "DOMAIN-Tudo". With the reviewed Q16637 entry loaded the
+    # figure drew a "Tudo" bar over the "Tudor" bar. The clipped row joins the reviewed class and is drawn once.
+    rows=(_named_rows('MACDEFGHIKLMNPQRSTVWY',4,15,'reviewed_uniprot_snapshot','Q:1','Domain','Tudor')
+          +_named_rows('MACDEFGHIKLMNPQRSTVWY',4,15,'uniprot_features','uf:1','','DOMAIN-Tudo'))
+    display,audit,_=_named_plan(rows)
+    named=[f for f in display if f['essential_class'].startswith('NAMED_DOMAIN:')]
+    assert [(f['provider'],f['essential_class'],f['class_label']) for f in named]==[
+        ('reviewed_uniprot_snapshot','NAMED_DOMAIN:tudor','Tudor')]
+    assert named[0]['source_feature_ids']==['Q:1','uf:1']
+    roles={(a['provider'],a['feature_id']):a['display_role'] for a in audit if a['source_isoform']=='A'}
+    assert roles[('uniprot_features','uf:1')]=='coalesced_same_essential_class'
+
+
+def test_clipped_name_merge_needs_a_prefix_label_and_an_overlap():
+    rows=(_named_rows('MACDEFGHIKLMNPQRSTVWY',4,10,'reviewed_uniprot_snapshot','Q:1','Domain','Tudor')
+          +_named_rows('MACDEFGHIKLMNPQRSTVWY',13,18,'uniprot_features','uf:1','','DOMAIN-Tudo')
+          +_named_rows('MACDEFGHIKLMNPQRSTVWY',4,10,'uniprot_features','uf:2','','DOMAIN-Kelch'))
+    display,_,_=_named_plan(rows)
+    got=sorted((f['provider'],tuple(f['source_feature_ids']),f['class_label']) for f in display if f['essential_class'])
+    assert got==[('reviewed_uniprot_snapshot',('Q:1',),'Tudor'),('uniprot_features',('uf:1',),'Tudo'),
+                 ('uniprot_features',('uf:2',),'Kelch')]

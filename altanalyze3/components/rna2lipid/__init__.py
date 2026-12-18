@@ -5,6 +5,10 @@ from .api import (
     PredictionResult,
     Rna2LipidBundle,
     load_bundle,
+    BULK_EVALUATION_BUNDLE_PATH,
+    LungSingleCellLipidBundle,
+    LungBulkEvaluationLipidBundle,
+    load_bulk_evaluation_bundle,
 )
 
 __all__ = [
@@ -14,4 +18,8 @@ __all__ = [
     "PredictionResult",
     "Rna2LipidBundle",
     "load_bundle",
+    "BULK_EVALUATION_BUNDLE_PATH",
+    "LungSingleCellLipidBundle",
+    "LungBulkEvaluationLipidBundle",
+    "load_bulk_evaluation_bundle",
 ]

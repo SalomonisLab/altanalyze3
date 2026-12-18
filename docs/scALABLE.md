@@ -42,7 +42,7 @@ their components, and the document that owns each fact, as of 2026-09-14.
 | rna2lipid | `altanalyze3/components/rna2lipid/` | lung lipid imputation per cell; AML lipid imputation per pseudobulk under `aml/` |
 | rna2metabolite | `altanalyze3/components/rna2metabolite/` | AML metabolite imputation per pseudobulk |
 | rna2grn | `altanalyze3/components/rna2grn/` | TF-to-target edge scores per pseudobulk and per-cell TF activity |
-| fastCNV | `altanalyze3/components/fastCNV/` | optional clone analysis behind `CELLHARMONY_ENABLE_FASTCNV` |
+| rna2cnv | `altanalyze3/components/rna2cnv/` | optional clone analysis behind `CELLHARMONY_ENABLE_FASTCNV` |
 
 ## Entry points
 

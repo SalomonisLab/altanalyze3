@@ -21,7 +21,7 @@ from altanalyze3.components.cellHarmony.marker_input_recovery import prepare_mar
 from altanalyze3.components.fastComm.api import FastCommParams, run_fastcomm
 from altanalyze3.components.fastComm.benchmark import FastCommBenchmarkParams, run_benchmark as run_fastcomm_benchmark
 from altanalyze3.components.fastComm.reporting import ExemplarReportParams, write_exemplar_report
-from altanalyze3.components.fastCNV.main import FastCNVParams, bundled_gene_coordinates, run_fastcnv
+from altanalyze3.components.rna2cnv.main import FastCNVParams, bundled_gene_coordinates, run_fastcnv
 from altanalyze3.components.rna2adt.api import load_bundle as load_rna2adt_bundle
 from altanalyze3.components.rna2lipid.api import load_bundle as load_rna2lipid_bundle
 from altanalyze3.components.rna2metabolite.api import load_bundle as load_rna2metabolite_bundle
@@ -223,15 +223,16 @@ def _attach_imputed_expression_metadata(
         info.update(log_base=encoding[1], log_pseudocount=encoding[2])
     # Preserve the float64 transform's rounding without holding a float64 copy
     # of a cells-by-features matrix. Only the final float32 layer is retained.
-    result = np.empty(prediction_matrix.shape, dtype=np.float32)
+    positive_lipid = (scale == 'log2p1' and adata.uns.get('prediction_target_scale') == 'native_relative_log2')
+    result = np.empty(prediction_matrix.shape, dtype=np.float64 if positive_lipid else np.float32)
     step = max(1, 2_000_000 // max(1, prediction_matrix.shape[1]))
     for start in range(0, len(result), step):
         result[start:start + step] = inverse_predictions(prediction_matrix[start:start + step], encoding)
     if not np.isfinite(result).all() or (encoding[1] is not None and encoding[2] == 0 and np.any(result <= 0)):
         raise ValueError("Abundance export overflow/underflow; do not clip or fill predictions.")
     adata.layers["counts"] = result
-    if scale == "native_relative_log2":
-        adata.uns["abundance_units"] = "relative; lipid-specific reference baselines"
+    if scale == "native_relative_log2" or positive_lipid:
+        adata.uns.setdefault("abundance_units", "relative; lipid-specific reference baselines")
         adata.uns["BH_policy"] = "full_panel_no_abundance_filter"
         info.update(abundance_units=adata.uns["abundance_units"], BH_policy=adata.uns["BH_policy"])
     return info
@@ -247,21 +248,34 @@ def _build_imputed_lipid_adata(
     impute_config = _reference_impute_config(reference_entry or {}, "lipids")
     bundle_path = impute_config.get("bundle_path")
     bundle = load_rna2lipid_bundle(bundle_path) if bundle_path else load_rna2lipid_bundle()
+    if getattr(bundle, "metadata", {}).get("model_object_class") == "lung_bulk_CPM_evaluation":
+        raise ValueError("The CPM lung model is restricted to internal bulk evaluations. "
+                         "Use the registered lung lipid-share model for scALABLE.")
     native_log2 = getattr(bundle, "metadata", {}).get("target_scale") == "native_relative_log2"
     configured_scale = _normalize_expression_scale(impute_config.get("expression_scale"))
-    if configured_scale and ((configured_scale == "native_relative_log2") != native_log2):
+    if configured_scale and native_log2 and configured_scale != 'log2p1':
         raise ValueError("The selected lipid bundle and reference target encoding disagree. "
-                         "Use the matching bundle and its target preprocessing metadata; do not relabel predictions.")
+                         "Native lipid model targets must be exported as positive log2(1+abundance), declared log2p1.")
     prediction_kwargs = {}
+    if native_log2:
+        prediction_kwargs['output_space'] = 'log2p1'
     if native_log2 and "log1p" in query_adata.uns:
         # scALABLE normalizes counts to CP10k and records the actual log base.
         # Convert only that declared log representation, preserving counts,
         # observations and every gene. Natural log uses Scanpy's base=None.
         declared_base = query_adata.uns["log1p"].get("base")
         prediction_kwargs["input_log_base"] = float(np.e if declared_base is None else declared_base)
+    if bundle.metadata.get("require_complete_RNA_inputs"):
+        input_total = query_adata.uns.get("RNA_normalization_target_sum")
+        if input_total is None:
+            raise ValueError("The lipid model requires a recorded RNA normalization total. "
+                             "Use the original counts or declare the verified full-library total for pre-normalized RNA.")
+        if "log1p" not in query_adata.uns:
+            raise ValueError("The lipid model requires RNA log-transform metadata with the normalization total.")
+        prediction_kwargs["input_normalization_target_sum"] = float(input_total)
     prediction = bundle.predict_from_adata(query_adata, **prediction_kwargs)
     prediction_df = prediction.predictions.reindex(query_adata.obs_names)
-    prediction_matrix = np.asarray(prediction_df.to_numpy(dtype=np.float32), dtype=np.float32)
+    prediction_matrix = prediction_df.to_numpy(dtype=np.float64 if native_log2 else np.float32)
 
     if not np.isfinite(prediction_matrix).all():
         raise ValueError("Nonfinite lipid predictions; do not silently fill or discard them.")
@@ -282,17 +296,19 @@ def _build_imputed_lipid_adata(
         obs=query_adata.obs.copy(),
         var=lipid_var,
     )
-    # Keep X on the native prediction scale for display, and provide a
-    # pseudo-linear layer so existing differential code does not interpret
-    # already logged lipid values as raw intensities.
+    if native_log2:
+        from altanalyze3.components.rna2lipid.output_scale import cptt_metadata
+        lipid_adata.uns.update(cptt_metadata())
+        if np.any(prediction_matrix<=0):
+            raise ValueError('Lipid expression output must be positive log2(1+abundance); do not clip.')
     scale_info = _attach_imputed_expression_metadata(
         lipid_adata,
         prediction_matrix,
-        expression_scale="native_relative_log2" if native_log2 else _normalize_expression_scale(
+        expression_scale="log2p1" if native_log2 else _normalize_expression_scale(
             impute_config.get("expression_scale", "log2"), default="log2"
         ),
         log_base=impute_config.get("log_base", 2.0),
-        log_pseudocount=impute_config.get("log_pseudocount"),
+        log_pseudocount=1.0 if native_log2 else impute_config.get("log_pseudocount"),
     )
     for key in ("X_umap",):
         if key in query_adata.obsm:
@@ -304,7 +320,7 @@ def _build_imputed_lipid_adata(
     summary = dict(prediction.summary)
     summary.update(scale_info)
     summary["clipped_negative_values"] = clipped_negative_values
-    summary["negative_log2_values_preserved"] = negative_values if native_log2 else 0
+    summary["negative_lipid_expression_values"] = negative_values
     lipid_adata.uns["prediction_summary"] = summary
     return lipid_adata, summary
 
@@ -1658,6 +1674,17 @@ def _run_cell_communication_differential(
     comparison_path = deg_dir / f"cell_communication_comparison_{comparison_tag}.tsv"
     detail_path = deg_dir / f"DEG_detailed_cell_communication_{comparison_tag}.tsv"
     summary_path = deg_dir / f"DEG_summary_cell_communication_{comparison_tag}.tsv"
+    from altanalyze3.components.fastComm.differential_report import write_report
+    report_config = (meta.get("differential") or {}).get("config") or {}
+    metric = report_config.get("report_metric", "adjp")
+    alpha = float(report_config.get("report_alpha", CELL_COMMUNICATION_DIFF_FDR))
+    report_path = deg_dir / f"fastComm_{comparison_tag}.xlsx"
+    write_report(report_path, {"Predictions": detailed.rename(columns={
+        "sender_state": "sender", "receiver_state": "receiver",
+        "pval": "raw_p", "fdr": "native_q",
+    })}, metric=metric, alpha=alpha, context=(
+        "Per-sample fastComm differential results. Only the selected P threshold applies."
+        if tested else "No replicate group test available. No inferential predictions."))
     detailed.to_csv(comparison_path, sep="\t", index=False)
     detailed.to_csv(detail_path, sep="\t", index=False)
     summary = (
@@ -1702,6 +1729,7 @@ def _run_cell_communication_differential(
         "archive": archive_path,
         "manifest": manifest_path,
         "cell_communication_comparison": comparison_path,
+        "fastcomm_predictions": report_path,
         detail_path.stem: detail_path,
         summary_path.stem: summary_path,
     }
@@ -2203,7 +2231,7 @@ def run_cellharmony_pipeline(
             f"matched_genes={lipid_summary.get('matched_genes')}/{lipid_summary.get('model_gene_count')}",
         )
         lipid_h5ad_path = outputs_dir / "combined_with_umap_and_markers_lipids.h5ad"
-        approx_result.query_adata.obsm["X_lipids"] = np.asarray(lipid_adata.X, dtype=np.float32)
+        approx_result.query_adata.obsm["X_lipids"] = np.asarray(lipid_adata.X)
         approx_result.query_adata.uns["lipid_feature_names"] = lipid_adata.var_names.astype(str).tolist()
         approx_result.query_adata.uns.setdefault("imputed_modalities", {})["lipids"] = {
             "obsm_key": "X_lipids", "feature_names_key": "lipid_feature_names", "summary": lipid_summary,
@@ -2450,8 +2478,8 @@ def run_cellharmony_pipeline(
     if _env_truthy("CELLHARMONY_ENABLE_FASTCNV", False):
         species_id = str(meta.get("species", "")).strip().lower()
         if species_id in {"human", "mouse"}:
-            store.update_job(job_id, progress=92, message="cellHarmony step 9 of 10: fastCNV clone analysis.")
-            store.append_log(job_id, "Running fastCNV clone analysis.")
+            store.update_job(job_id, progress=92, message="cellHarmony step 9 of 10: rna2cnv clone analysis.")
+            store.append_log(job_id, "Running rna2cnv clone analysis.")
             fastcnv_dir = outputs_dir / "fastCNV"
             fastcnv_dir.mkdir(parents=True, exist_ok=True)
             sample_key = next(
@@ -2477,9 +2505,9 @@ def run_cellharmony_pipeline(
                 "sample_key": sample_key,
                 "artifacts": {key: str(value) for key, value in fastcnv_outputs.items()},
             }
-            store.append_log(job_id, "fastCNV clone analysis complete.")
+            store.append_log(job_id, "rna2cnv clone analysis complete.")
         else:
-            store.append_log(job_id, f"Skipping fastCNV: unsupported species '{species_id}'.")
+            store.append_log(job_id, f"Skipping rna2cnv: unsupported species '{species_id}'.")
             fastcnv_analysis = {"enabled": False, "message": f"Unsupported species '{species_id}'."}
     for key, path in artifacts.items():
         store.add_artifact(job_id, key, path)

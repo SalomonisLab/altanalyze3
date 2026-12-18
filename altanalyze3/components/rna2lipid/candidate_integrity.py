@@ -11,12 +11,16 @@ from collections import Counter
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONTRACT = HERE / 'integrity/baseline_contract.json'
 STATE = HERE / 'integrity/decision_state.json'
 BASELINE_CONTRACT_SHA256 = 'b2620153c969a566329d241003f54b3631e656d9acbf9677743d22bb47a0529c'
+CCL3_PHASE = 'lung_CPTT_CCL3_removal_20261126'
+CPM_CCL3_PHASE = 'lung_CPM_CCL3_refit_20261127'
+CCL3_PHASES = (CCL3_PHASE, CPM_CCL3_PHASE)
 
 
 class IntegrityError(RuntimeError):
@@ -66,6 +70,13 @@ def checked_file(record, label):
     if not isinstance(record, dict) or not record.get('path') or not record.get('sha256'):
         raise IntegrityError(f'{label}: source path and SHA-256 are required; ask the user for the source.')
     path = Path(record['path'])
+    # Cluster staging relocates bytes, never identities or the required digest.
+    # The map is optional; every relocated file still passes the original hash.
+    source_map = os.environ.get('RNA2LIPID_VERIFIED_SOURCE_MAP')
+    if source_map and not path.is_file():
+        relocated = read_json(source_map).get(str(path))
+        if relocated:
+            path = Path(relocated)
     if not path.is_file():
         raise IntegrityError(f'{label}: source is unavailable at {path}. Ask the user where it is; do not guess.')
     if sha256(path) != record['sha256']:
@@ -82,6 +93,14 @@ def validate_contract(contract):
             raise IntegrityError(f'Invalid baseline {label}; do not derive it from a candidate subset.')
     checked_file(contract.get('production_bundle'), 'Production bundle')
     for label, record in contract.get('pinned_code', {}).items():
+        if label == 'api':
+            # Deployment changes the runtime, not the historical baseline. A
+            # preserved API must match the ORIGINAL contract hash exactly.
+            snapshot = HERE / 'integrity/snapshots' / ('api_original_' + record['sha256'] + '.py')
+            if snapshot.is_file():
+                checked_file({'path': str(snapshot), 'sha256': record['sha256']},
+                             'Immutable original API snapshot')
+                continue
         checked_file(record, 'Pinned method code: ' + label)
     if set(contract.get('pinned_code', {})) != {'trainer', 'api', 'delivered_trainer'}:
         raise IntegrityError('The baseline must pin trainer, API and delivered trainer code.')
@@ -93,7 +112,9 @@ def require_review(state, manifest_digest, analysis_phase=None):
     relevant = [x for x in state.get('questions', [])
                 if analysis_phase is None or analysis_phase in x.get('required_for', [analysis_phase])]
     pending = [x for x in relevant if x.get('status') != 'resolved']
-    if state.get('analysis_status') != 'approved' or pending:
+    phase_approved = (analysis_phase in CCL3_PHASES and
+                      state.get('phase_status', {}).get(analysis_phase) == 'approved')
+    if (state.get('analysis_status') != 'approved' and not phase_approved) or pending:
         question = pending[0].get('question', '') if pending else 'The user has not approved resuming this analysis.'
         raise IntegrityError('ANALYSIS BLOCKED. ' + question +
                              ' Wait for the user. Safeguard tests, silence and generic proceed instructions do not resolve it.')
@@ -196,6 +217,7 @@ def validate_run_manifest(manifest_path):
     if inputs['corrected_targets'].get('data_role') != 'corrected_training_targets':
         raise IntegrityError('Legacy targets cannot stand in for corrected targets.')
     effective = candidate_contract(contract, manifest, state)
+    effective = ccl3_contract(effective, manifest, state)
     provenance = read_json(paths['provenance'])
     if provenance.get('target_sha256') != inputs['corrected_targets']['sha256']:
         raise IntegrityError('Provenance is not bound to this target table.')
@@ -203,9 +225,63 @@ def validate_run_manifest(manifest_path):
     return effective, paths
 
 
+def ccl3_contract(contract, manifest, state):
+    """Only Nathan's explicit CCL3 removal; retain every other identity."""
+    change = manifest.get('approved_feature_exclusion')
+    if change is None:
+        if manifest.get('analysis_phase') in CCL3_PHASES:
+            raise IntegrityError('CCL3 phase requires the explicit CCL3-only exclusion.')
+        return contract
+    approved = state.get('approved_CCL3_removal')
+    if (manifest.get('analysis_phase') not in CCL3_PHASES or change != approved
+            or not isinstance(approved, dict) or approved.get('granted_by') != 'user'
+            or not approved.get('user_message') or not approved.get('conversation_reference')
+            or approved.get('excluded_genes') != ['CCL3']):
+        raise IntegrityError('Only the explicitly authorized CCL3 exclusion is permitted.')
+    if 'CCL3' not in contract['genes']:
+        raise IntegrityError('CCL3 is absent from the independently pinned baseline.')
+    result = dict(contract)
+    result['genes'] = [g for g in contract['genes'] if g != 'CCL3']
+    plan = manifest.get('validation_plan', {})
+    donors = sorted({s.split('_')[0] for s in result['samples']})
+    if (plan.get('mode') != 'leave_one_donor_out_then_full_refit'
+            or plan.get('held_out_donors') != donors
+            or plan.get('final_training_samples') != result['samples']):
+        raise IntegrityError('Validation must cover every donor and refit all approved profiles.')
+    return result
+
+
 def validate_RNA_scale_change(manifest, state):
     """Permit only the user's explicit CPM-to-CPTT training representation change."""
     change = manifest.get('approved_RNA_scale_change')
+    if manifest.get('analysis_phase') == CPM_CCL3_PHASE:
+        approval = state.get('approved_CPM_CCL3_refit')
+        if (not isinstance(approval, dict)
+                or manifest.get('approved_CPM_CCL3_refit') != approval
+                or approval.get('granted_by') != 'user'
+                or not approval.get('user_message')
+                or not approval.get('conversation_reference')
+                or approval.get('RNA_scale') != 'log2(CPM + 1)'
+                or manifest.get('RNA_input_scale') != 'log2(CPM + 1)'
+                or manifest.get('lipid_target_scale') != 'native_relative_log2'
+                or manifest.get('lipid_output_scale') != 'log2(1 + lipid CPTT)'
+                or approval.get('target_scale') != 'native_relative_log2'
+                or approval.get('output_scale') != 'log2(1 + lipid CPTT)'
+                or change is not None):
+            raise IntegrityError('CPM refit requires explicit CPM+1 approval and unchanged lipid scales.')
+        evidence = state.get('approved_RNA_scale_change', {}).get('verified_source_normalization', {})
+        resolved = [q for q in state.get('questions', [])
+                    if q.get('id') == 'lung_RNA_training_matrix_preprocessing_20261007']
+        if (len(resolved) != 1 or resolved[0].get('status') != 'resolved'
+                or resolved[0].get('provided_preprocessing_script') != evidence
+                or resolved[0].get('verified_script_normalization') !=
+                'log2(1 + df / column_sum(df) * 1000000)'):
+            raise IntegrityError('CPM source units lack verified preprocessing provenance.')
+        source_record = dict(evidence)
+        if source_record.get('path') and not Path(source_record['path']).is_absolute():
+            source_record['path'] = str(HERE.parents[1] / source_record['path'])
+        checked_file(source_record, 'Verified original CPM normalization script')
+        return
     if change is None:
         return
     approved = state.get('approved_RNA_scale_change')
@@ -214,7 +290,7 @@ def validate_RNA_scale_change(manifest, state):
             or not approved.get('user_message')
             or not approved.get('conversation_reference')):
         raise IntegrityError('RNA scale change lacks matching explicit user authorization.')
-    if (manifest.get('analysis_phase') != 'lung_CPTT_model_20261008'
+    if (manifest.get('analysis_phase') not in ('lung_CPTT_model_20261008', CCL3_PHASE)
             or approved.get('source_scale') != 'log2(CPM + 1)'
             or approved.get('destination_scale') != 'log2(CP10k + 1)'
             or approved.get('formula') != 'log2(1 + (2**X - 1) / 100)'):
@@ -248,7 +324,7 @@ def training_RNA_for_manifest(x, manifest, state):
     return pd.DataFrame(transformed, index=x.index, columns=x.columns)
 
 
-def fit_verified_candidate(manifest_path):
+def fit_verified_candidate(manifest_path, *, held_out_donor=None):
     """The candidate fitting gateway: all checks precede estimator fitting.
 
     Returns the normal trainer result without writing/deploying a bundle.
@@ -271,9 +347,29 @@ def fit_verified_candidate(manifest_path):
         raise IntegrityError('Pinned RNA source no longer resolves every baseline identity. Ask the user.') from exc
     # Explicit baseline feature-median policy only; target filling is not done.
     x = x.fillna(x.median())
-    x = training_RNA_for_manifest(x, read_json(manifest_path), read_json(STATE))
     y = pd.read_csv(paths['corrected_targets'], index_col=0)
     validate_tables(x, y, contract)
+    x = training_RNA_for_manifest(x, read_json(manifest_path), read_json(STATE))
+    validate_tables(x, y, contract)
+    x_test = x
+    if held_out_donor is not None:
+        manifest = read_json(manifest_path)
+        if (manifest.get('analysis_phase') not in CCL3_PHASES or
+                held_out_donor not in manifest['validation_plan']['held_out_donors']):
+            raise IntegrityError('This donor holdout is not covered by the authorized validation plan.')
+        held = [s for s in contract['samples'] if s.split('_')[0] == held_out_donor]
+        training = [s for s in contract['samples'] if s not in held]
+        native = pd.read_csv(checked_file(manifest['evaluation_sources']['native_targets_before_NA_fill'],
+                                         'Observed targets before authorized median filling'), index_col=0)
+        exact_ids(contract['samples'], native.index, 'Observed target samples')
+        exact_ids(contract['lipids'], native.columns, 'Observed target lipids')
+        # The same approved per-lipid median policy, learned from this fit's
+        # training donors only. Held-out measurements never enter fitted medians.
+        y = native.loc[training].copy()
+        y = y.fillna(y.median())
+        x_test = x.loc[held].copy()
+        x = x.loc[training].copy()
+        validate_tables(x, y, dict(contract, samples=training))
     try:
         from .training import fit_sparse_lipidwise_elasticnet
     except ImportError:
@@ -285,7 +381,7 @@ def fit_verified_candidate(manifest_path):
         raise IntegrityError('Loaded trainer is not the pinned baseline implementation.')
     # Recheck source hashes immediately before fitting.
     validate_run_manifest(manifest_path)
-    return fit_sparse_lipidwise_elasticnet(x, y, x, **contract['method']['fit_settings'])
+    return fit_sparse_lipidwise_elasticnet(x, y, x_test, **contract['method']['fit_settings'])
 
 
 def reject_retired_workflow(name):

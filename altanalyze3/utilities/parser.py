@@ -13,8 +13,8 @@ from altanalyze3.components.aggregate.main import aggregate
 from altanalyze3.components.psi.psi_single import run_psi
 from altanalyze3.components.psi.differential import run_bulk_differential_cli
 from altanalyze3.components.gene_model.gene_model_index import build_index
-from altanalyze3.components.fastCNV.main import bundled_gene_coordinates
-from altanalyze3.components.fastCNV.main import run_from_altanalyze_args as run_fastcnv
+from altanalyze3.components.rna2cnv.main import bundled_gene_coordinates
+from altanalyze3.components.rna2cnv.main import run_from_altanalyze_args as run_fastcnv
 from altanalyze3.components.long_read.cli import (
     run_sclr,
     run_sclr_junctions,
@@ -362,9 +362,10 @@ class ArgsParser():
         diff_parser.add_argument("--tmp", type=Path, default=Path("/tmp/altanalyze_tmp"), help="Temporary directory")
         diff_parser.add_argument("--loglevel", type=str, default="INFO", help="Logging level")
 
-        # fastCNV parameters
+        # rna2cnv parameters
         fastcnv_parser = subparsers.add_parser(
-            "fastcnv",
+            "rna2cnv",
+            aliases=["fastcnv"],
             parents=[parent_parser],
             help="Run first-pass state-aware CNV calls from a cellHarmony h5ad"
         )
@@ -397,7 +398,7 @@ class ArgsParser():
         fastcnv_parser.add_argument("--nmf-max-iter", type=int, default=300, help="Maximum sparse NMF iterations")
         fastcnv_parser.add_argument("--skip-clones", action="store_true", help="Only write first-pass cell-level CNV calls")
         fastcnv_parser.add_argument("--skip-pdf", action="store_true", help="Skip clone-level genome PDF export")
-        fastcnv_parser.add_argument("--write-h5ad", action="store_true", help="Write an h5ad copy with fastCNV obs columns")
+        fastcnv_parser.add_argument("--write-h5ad", action="store_true", help="Write an h5ad copy with CNV obs columns")
         fastcnv_parser.add_argument("--max-cells-per-state", type=int, default=None, help="Optional cap for fast exploratory runs")
         fastcnv_parser.add_argument("--random-state", type=int, default=0)
         self.add_common_arguments(fastcnv_parser)
@@ -785,6 +786,7 @@ class ArgsParser():
         snaf_parser.add_argument("--tumor_prevalance_cutoff", default=0.1, type=float, help="prevalance: min tumor fraction. Default: 0.1")
         snaf_parser.add_argument("--control_stats", default=None, type=str, help="Precomputed control-stats table from `snaf-precompute-control` (default: auto-detect <gtex_db>.snaf_stats.tsv.gz). When present, the full control matrix is NOT loaded and BayesTS is not re-run.")
         snaf_parser.add_argument("--max_bayests_percentile", default=0.9, type=float, help="Drop sifted neojunctions whose precomputed BayesTS percentile exceeds this (0-1; lower=more tumor-specific). DEFAULT 0.9 (BayesTS filtering ON); auto-skips when the control has no BayesTS. Pass 1.0 (or a value >=1) to disable.")
+        snaf_parser.add_argument("--resume_t", action="store_true", help="Reuse an existing <output>/after_prediction.p instead of recomputing translation, binding and immunogenicity (jcmq.run), then generate the results from it. Refuses a pickle that is absent or empty and runs normally.")
         snaf_parser.add_argument("--export_proteomics", action="store_true", help="Export candidate FASTA/source manifest for optional external pyNeoQuant")
         snaf_parser.add_argument("--canonical_fasta", default=None, help="Optional canonical protein FASTA included in the proteomics export")
         snaf_parser.add_argument("--galaxy_integration", action="store_true", help="Create additional iPepGen Galaxy input files and per-sample collections")
@@ -987,7 +989,7 @@ class ArgsParser():
             sys.exit(1)
         if self.args.gene_coordinates is None:
             if self.args.species is None:
-                logging.error("Either --gene-coordinates or --species is required for fastcnv")
+                logging.error("Either --gene-coordinates or --species is required for rna2cnv")
                 sys.exit(1)
             self.args.gene_coordinates = bundled_gene_coordinates(self.args.species)
         if not self.args.gene_coordinates.exists():

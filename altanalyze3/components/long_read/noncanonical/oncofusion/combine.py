@@ -25,7 +25,17 @@ KMT2A_PARTNERS_ANY = True   # every KMT2A partner is a KMT2A rearrangement (WHO/
 GROUP = {}
 for r in csv.DictReader(open(sys.argv[4]), delimiter='\t'):   # mds_metadata_bam_fixed.txt
     GROUP[f"{r['uid']}__{r['library']}" if r['library'] else r['uid']] = r['groups']
-HEALTHY = {'young', 'aged'}
+def healthy_groups(argv):
+    """Groups counted as healthy in reads_healthy: argv[6] as comma-separated labels, else the KINNEX pair.
+
+    ONT-AML (2026-12-06): the KINNEX default made all 23 normal_sorted libraries count as disease, so
+    reads_healthy was 0 in every row. The pipeline passes config['healthy_groups'] here.
+    """
+    labels = [x for x in (argv[6].split(',') if len(argv) > 6 else []) if x]
+    return set(labels) if labels else {'young', 'aged'}
+
+
+HEALTHY = healthy_groups(sys.argv)
 GSTRAND = {}
 with gzip.open(os.path.join(REF, 'genes.tsv.gz'), 'rt') as h:
     for r in csv.DictReader(h, delimiter='\t'):

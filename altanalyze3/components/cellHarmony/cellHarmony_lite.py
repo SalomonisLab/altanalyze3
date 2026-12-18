@@ -165,6 +165,7 @@ def normalize_adata(adata, show_progress=False):
     else:
         normalize_total()
         log_transform()
+    adata.uns["RNA_normalization_target_sum"] = 10000.0
 
 def save_marker_genes(adata, groupby, output_file):
     deg = pd.DataFrame(adata.uns['rank_genes_groups']['names'])

@@ -18,7 +18,7 @@ def render(root, output, evidence_set='A_tool_thresholds', top_labels=None, labe
     FULL1 = None
     COMBINE = combine
     ADD_LOY = include_loy
-    from ..bam.clonal_inference.detection_plotting import require_arial
+    from ..bam.isophylo.detection_plotting import require_arial
     require_arial()
     LOYNAME = 'LOY (loss of chromosome Y)‡'
     V = pd.read_csv(R + '/tables/variant_summary_for_figure__%s.tsv' % SET, sep='\t')

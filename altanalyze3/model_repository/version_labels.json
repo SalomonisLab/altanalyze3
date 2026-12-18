@@ -39,6 +39,11 @@
     "variant": "lung",
     "version": "v1.1"
   },
+  "rna2lipid:sha256:91648644188242bd3965e5dfa3928a91e6b794b5b9d49479972674d5186f5c4c": {
+    "modality": "rna2lipid",
+    "variant": "lung",
+    "version": "v1.2"
+  },
   "rna2lipid:sha256:9f50b9acacfa964261ce4e662d6b31cdbe4b90b1785570e50433193aa6dd8742": {
     "modality": "rna2lipid",
     "variant": "lung",

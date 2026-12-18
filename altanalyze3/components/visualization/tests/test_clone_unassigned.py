@@ -16,7 +16,7 @@ class UnassignedTests(unittest.TestCase):
    p=Path(tmp);self.fixture(p)
    for include in [False,True]:
     o=p/str(include)
-    with patch('matplotlib.figure.Figure.savefig'), patch('altanalyze3.components.bam.clonal_inference.detection_plotting.require_arial'):
+    with patch('matplotlib.figure.Figure.savefig'), patch('altanalyze3.components.bam.isophylo.detection_plotting.require_arial'):
      v=render(p,o,include_unassigned=include)
     d=pd.read_csv(o/'clinical_cell_assignments.tsv.gz',sep='\t')
     self.assertEqual(len(d),5 if include else 3)
@@ -30,7 +30,7 @@ class UnassignedTests(unittest.TestCase):
    p=Path(tmp);self.fixture(p)
    a=pd.read_csv(p/'cell_assignments.tsv.gz',sep='\t');a.loc[a['sample']=='s2','node']=-1;a.to_csv(p/'cell_assignments.tsv.gz',sep='\t',index=False)
    a['clone']=a.node.map({0:'WT',1:'SC1',-1:'U'});a.groupby(['sample','clone']).size().rename('cells').reset_index().to_csv(p/'clone_frequencies.tsv',sep='\t',index=False)
-   with patch('altanalyze3.components.bam.clonal_inference.detection_plotting.require_arial'),self.assertRaisesRegex(ValueError,'No assigned cells'):render(p,p/'out')
+   with patch('altanalyze3.components.bam.isophylo.detection_plotting.require_arial'),self.assertRaisesRegex(ValueError,'No assigned cells'):render(p,p/'out')
  def test_default_cli(self):
   p=argparse.ArgumentParser();add_arguments(p)
   self.assertFalse(p.parse_args(['--figures','x','--output','y']).include_unassigned)

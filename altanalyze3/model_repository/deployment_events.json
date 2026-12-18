@@ -1,5 +1,36 @@
 {
-  "schema_version": "1.0",
-  "events": [],
-  "note": "No deployment dates or promotion approvals have been supplied. Git repository intervals are recorded separately."
+  "events": [
+    {
+      "event": "Configured and verified CPTT v1.2 as the lung single-cell default; CPM v1.1 restricted to internal bulk evaluation",
+      "git_commit": null,
+      "git_push": false,
+      "id": "lung-CPTT-v1.2-local-default-20261126",
+      "new_bundle_sha256": "4753b09db27ccb4f628751aa35427641e0e012e854ee6a650596070c840158ad",
+      "new_model_version_id": "rna2lipid:sha256:91648644188242bd3965e5dfa3928a91e6b794b5b9d49479972674d5186f5c4c",
+      "online_deployment": false,
+      "previous_bundle_sha256": "e67f2ac72abfc79ba4fb1e006c08ad664bd8297a585c156f62b412defb887689",
+      "previous_observed_model_version_id": "rna2lipid:sha256:83ca5d1e86d8ec9ee82d37c71aeb4b6654c65384b72a424f4d46b34cefade90a",
+      "recorded_at": "2026-11-26T15:44:49.372585+00:00",
+      "retroactive_first_deployment_dates_inferred": false,
+      "scope": "local AltAnalyze3 checkout and model repositories",
+      "source_approval_record": "AltAnalyze3 components/rna2lipid/integrity/decision_state.json deployment_authorization_v12",
+      "verification_receipt": "models/rna2lipid/v1.2/lung/LOCAL_DEPLOYMENT_VERIFICATION.json",
+      "verification_receipt_sha256": "958a5aeeda14f18861c2078f566c6a7c1f9cfe1fcf5ac55e9677d07cdf71d0e6",
+      "verified_at": "2026-11-26T15:51:30.833225+00:00"
+    },
+    {
+      "bundle_sha256": "4753b09db27ccb4f628751aa35427641e0e012e854ee6a650596070c840158ad",
+      "event": "Held model publication and database activation after full-profile extrapolation diagnosis",
+      "git_commit": null,
+      "git_push": false,
+      "id": "lung-CPTT-v1.2-activation-held-20261126",
+      "model_version_id": "rna2lipid:sha256:91648644188242bd3965e5dfa3928a91e6b794b5b9d49479972674d5186f5c4c",
+      "new_preprocessing_authorized": false,
+      "online_deployment": false,
+      "recorded_at": "2026-11-27T01:01:25.636540+00:00",
+      "scientific_review": "models/rna2lipid/v1.2/lung/evaluations/CellRef2/EXTRAPOLATION_REVIEW.md"
+    }
+  ],
+  "note": "Dated events distinguish local configuration from online deployment; historical gaps remain unknown.",
+  "schema_version": "1.0"
 }

@@ -9,7 +9,7 @@ from importlib.metadata import version, PackageNotFoundError
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 REGISTRY_PATH = Path(__file__).with_name("catalog.json")
 INFERENCE_FILES = {
-    "rna2lipid": ["rna2lipid/api.py"],
+    "rna2lipid": ["rna2lipid/api.py", "rna2lipid/output_scale.py"],
     "rna2adt": ["rna2adt/api.py", "rna2adt/training.py", "rna2adt/rna2lipid_arch.py", "rna2adt/lung/model.py", "rna2adt/mouse/train_mouse.py", "rna2adt/generalizable.py", "rna2adt/centroid.py", "rna2adt/targeted.py"],
     "rna2grn": ["rna2grn/api.py", "rna2grn/model.py"],
     "rna2metabolite": ["rna2metabolite/api.py", "rna2metabolite/_impute.py", "rna2metabolite/missingness_release.py"],
@@ -108,7 +108,8 @@ def describe_model(component, artifacts, *, code_paths=None, catalog_path=REGIST
             if record["model_version_id"] == artifact_id:
                 result["registry_status"] = record["status"]
                 result["registry_name"] = record["name"]
-                for key in ("model_modality", "model_version", "model_variant", "model_display_id", "registry_path"):
+                for key in ("model_modality", "model_version", "model_variant", "model_display_id", "registry_path",
+                            "model_object_class", "RNA_input_scale", "intended_use", "trained_at"):
                     if key in record:
                         result[key] = record[key]
                 break

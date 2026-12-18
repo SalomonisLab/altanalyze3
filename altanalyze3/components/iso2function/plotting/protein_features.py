@@ -148,6 +148,42 @@ def _coalesce_overlapping_same_annotation(display, audit_by_id):
     return _coalesce_same_essential_class(kept, audit_by_id)
 
 
+def _overlaps(f, g, lo_key, hi_key):
+    return (f.get(lo_key) not in ('', None) and g.get(lo_key) not in ('', None)
+            and int(g[lo_key]) <= int(f[hi_key]) and int(f[lo_key]) <= int(g[hi_key]))
+
+
+def _merge_clipped_uniprot_names(display):
+    """Give a clipped EnsMart100 UniProt name the class of the reviewed UniProt row it abbreviates.
+
+    EnsMart100 UniProt descriptions lose trailing characters ("DOMAIN-Tudo" for the SMN1 Tudor domain,
+    "REGION-P1 (binding site for GEMIN2" without its closing parenthesis). The mandatory named-domain and
+    named-motif rules key the class on the literal label, so when the reviewed UniProt snapshot is also loaded
+    the same domain received two classes and two bars ("Tudo" over "Tudor", SMN1 2026-12-12). A uniprot_features
+    row takes the class of a reviewed_uniprot_snapshot row of the same kind when its label is a strict prefix of
+    the reviewed label and the two intervals overlap (on A, or on B for rows without an A coordinate). The
+    coalescing below then draws one bar from the reviewed row; the clipped row stays in the audit as coalesced.
+    No other class, provider or label is changed.
+    """
+    kinds = ('NAMED_DOMAIN:', 'NAMED_MOTIF:')
+    reviewed = [g for g in display if g.get('provider') == 'reviewed_uniprot_snapshot'
+                and str(g.get('essential_class', '')).startswith(kinds)]
+    for f in display:
+        cls = str(f.get('essential_class', ''))
+        if f.get('provider') != 'uniprot_features' or not cls.startswith(kinds):
+            continue
+        kind, label = cls.split(':', 1)
+        lo, hi = ('A_start', 'A_end') if f['A_start'] != '' else ('B_native_start', 'B_native_end')
+        hosts = [g for g in reviewed if g['essential_class'].split(':', 1)[0] == kind
+                 and g['essential_class'].split(':', 1)[1] != label and g['essential_class'].split(':', 1)[1].startswith(label)
+                 and _overlaps(f, g, lo, hi)]
+        if not hosts:
+            continue
+        g = max(hosts, key=lambda g: min(int(g[hi]), int(f[hi])) - max(int(g[lo]), int(f[lo])))
+        for k in ('essential_class', 'class_label', 'class_priority', 'class_color', 'class_display'):
+            f[k] = g[k]
+
+
 def _coalesce_same_essential_class(display, audit_by_id):
     """One bar per essential class where its rows overlap, across providers.
 
@@ -156,6 +192,7 @@ def _coalesce_same_essential_class(display, audit_by_id):
     the other rows stay in the audit as coalesced_same_essential_class with their providers.
     Non-overlapping members of a class (the four TM helices) stay separate.
     """
+    _merge_clipped_uniprot_names(display)
     groups = defaultdict(list)
     kept = []
     for f in display:
@@ -353,13 +390,23 @@ def feature_reference_selection(values,pairs,feature_rows):
 
 
 def feature_plan(pair, feature_rows, sequences, feature_types=DEFAULT_TYPES, sources=PRIMARY_SOURCES, reference_proteins=None,
-                 essential=None):
+                 essential=None, model_genes=None):
     """One explicit display policy; source rows are never silently discarded.
 
     Functional reviewed UniProt and literature annotations are the default view.
     Other sources, types and unresolved placements remain in the display audit.
     Essential classes (``essential``: the loaded whitelist; None loads the packaged file)
     are displayed whatever the source and type selection says.
+    model_genes (multi-gene runs only; None keeps the single-gene behaviour): isoform -> genes whose sequence the model
+    carries (own ensg plus partner_ensg). A feature of a gene that model B does not carry is never placed on B from the
+    A-to-B alignment: an unrelated partner protein aligns a few residues by chance (2026-12-10, MCEMP1 TM drawn on the
+    TRAPPC5 comparator from 2 aligned, 0 identical residues). It is recorded as absent on B.
+    The same applies to a feature whose reference genomic span B does not cover at all (B's feature_projections row has
+    genomic_coverage 0) and whose exact sequence B lacks: the global A-to-B alignment places B residues there by chance
+    (2026-12-12, FLT3 kinase drawn on an intron-4-retaining 182 aa isoform from 12 aligned, 7 identical of 334
+    residues). It is recorded as absent on B, pair_projection_status not_projected_genomic_span_absent_from_B. An empty
+    genomic_coverage (no genomic intervals for the feature) keeps the alignment placement. Limit: a feature that lies
+    wholly inside an exon B replaces with a homologous mutually exclusive exon is also recorded absent on B.
     Identical displayed intervals/annotations are coalesced only for presentation, and so
     is the same annotation repeated on overlapping intervals from several reference proteins.
     """
@@ -404,10 +451,14 @@ def feature_plan(pair, feature_rows, sequences, feature_types=DEFAULT_TYPES, sou
         start,end=int(r['query_start']),int(r['query_end'])
         if not 1<=start<=end<=len(seq_a):raise ValueError('Invalid native A feature placement')
         projection=project_feature(seq_a,seq_b,start,end,mapping)
-        mapped=[i for i in range(start-1,end) if i in mapping]
+        foreign=model_genes is not None and r.get('ensg','') not in model_genes[b]
+        # B covers none of the feature's genomic span and lacks its exact sequence: alignment placements there are chance.
+        uncovered=str(rb.get('genomic_coverage','')) not in ('','None') and float(rb['genomic_coverage'])==0 and rb['status']!='intact_sequence'
+        blocked=foreign or uncovered
+        mapped=[i for i in range(start-1,end) if i in mapping and not blocked]
         identical=[i+1 for i in mapped if seq_a[i]==seq_b[mapping[i]]]
         altered=[i+1 for i in mapped if seq_a[i]!=seq_b[mapping[i]]]
-        absent=[i+1 for i in range(start-1,end) if i not in mapping]
+        absent=[i+1 for i in range(start-1,end) if i not in mapping or blocked]
         mapped_q=[mapping[i]+1 for i in mapped]
         insertions=[e for e in alignment_segments(seq_a,seq_b,mapping) if e['state']=='inserted' and mapped_q
                     and min(mapped_q)<e['B_start'] and e['B_end']<max(mapped_q)]
@@ -416,9 +467,10 @@ def feature_plan(pair, feature_rows, sequences, feature_types=DEFAULT_TYPES, sou
                     len(identical)==end-start+1 and runs(mapped_q)==[(projection['query_start'],projection['query_end'])])
         status=('retained' if exact_span else 'ambiguous_placement' if projection['status'] in ('ambiguous_repeated_sequence','intact_sequence')
                 else 'absent' if not mapped else 'partial' if absent else 'altered')
+        if blocked:status='absent'
         # Independent ref-to-B audit can differ from pair-to-B context when the
         # reference is not A. Never hide that disagreement or assert a loss.
-        disagreement=projection['status']!=rb['status']
+        disagreement=projection['status']!=rb['status'] and not blocked
         if disagreement:status='projection_disagreement'
         item=dict(gene_symbol=pair['gene_symbol'],isoform_A=a,isoform_B=b,provider=r['provider'],feature_id=r['feature_id'],
                   feature_type=r['name'],description=r['description'],reference_protein=r['reference_protein'],
@@ -427,7 +479,9 @@ def feature_plan(pair, feature_rows, sequences, feature_types=DEFAULT_TYPES, sou
                   feature_length=end-start+1,identical_residues=len(identical),altered_residues=len(altered),absent_residues=len(absent),
                   inserted_residues=n_inserted,insertion_anchors=[(e['A_anchor'],e['B_end']-e['B_start']+1) for e in insertions],
                   identical_segments=runs(identical),altered_segments=runs(altered),absent_segments=runs(absent),
-                  B_native_segments=runs(mapped_q),status=status,source_B_status=rb['status'],pair_projection_status=projection['status'],
+                  B_native_segments=runs(mapped_q),status=status,source_B_status=rb['status'],
+                  pair_projection_status=('not_projected_gene_absent_from_B' if foreign else
+                                          'not_projected_genomic_span_absent_from_B' if uncovered else projection['status']),
                   projection_disagreement=disagreement,evidence=r.get('evidence',''),source_feature_ids=[r['feature_id']],**essential_fields)
         key=(start,end,r['name'],r['description'],r['provider'])
         if key in seen:
@@ -436,7 +490,7 @@ def feature_plan(pair, feature_rows, sequences, feature_types=DEFAULT_TYPES, sou
     display=_coalesce_overlapping_same_annotation(display,audit_by_id)
     _number_essential(display)
     display.sort(key=lambda f:(f['A_start'] if f['A_start']!='' else math.inf,f['A_end'] if f['A_end']!='' else math.inf,f['feature_type'],f['description'],f['provider']))
-    for i,f in enumerate(display,1):f['display_id']='F'+str(i)
+    for i,f in enumerate(display,1):f['display_id']='annotation_'+str(i)
     return display,audit,alignment_segments(seq_a,seq_b,mapping)
 
 
@@ -472,6 +526,29 @@ def _mpl():
 
 def _clean_label(value):
     return re.sub(r'\s*\(literature construct\)\s*','',value).strip() or 'Unnamed feature'
+
+
+def _is_feature_index(value):
+    return re.fullmatch(r'F\d+', value.strip(), flags=re.IGNORECASE) is not None
+
+
+def _feature_name(feature):
+    names = {
+        'PF07140': 'IFNGR1 D2 domain',
+        'PF09294': 'Interferon/interleukin receptor domain',
+    }
+    feature_type = feature.get('feature_type', '').strip()
+    if feature_type in names:
+        return names[feature_type]
+    name = _clean_label(feature.get('description', ''))
+    if feature.get('provider') == 'uniprot_features' and name.startswith('DOMAIN-'):
+        name = _clean_label(name[len('DOMAIN-'):])
+    if name == 'Unnamed feature' or _is_feature_index(name):
+        if not feature_type or _is_feature_index(feature_type) or re.fullmatch(
+                r'(?:PF|IPR|SSF)\d+(?:\.\d+)?|domain|feature', feature_type, re.I):
+            raise ValueError('Missing domain name for ' + (feature_type or 'unidentified annotation'))
+        return feature_type
+    return name
 
 
 def _text(ax,x,y,value,**kwargs):
@@ -554,9 +631,8 @@ def render_pair(pair, features, events, sequences, models, context, page_index=1
         # Fixed paired A/B rows preserve color-independent interpretability.
         _text(track,-.022,1,'A',transform=track.get_yaxis_transform(),fontsize=8.5,ha='right',va='center',role='pair_row_A')
         _text(track,-.022,0,'B',transform=track.get_yaxis_transform(),fontsize=8.5,ha='right',va='center',role='pair_row_B')
-        desc=_clean_label(f['description'])
-        prefix=f['display_id']+'  '+f['feature_type']
-        label=prefix+'\n'+'\n'.join(textwrap.wrap(desc,width=34))
+        desc=_feature_name(f)
+        label='\n'.join(textwrap.wrap(desc,width=34))
         if f['provider']=='literature_construct_snapshot':label+=' [literature]'
         left=fig.text(.045,center/height,label,fontsize=9.1,va='center',linespacing=1.1,color=COLORS['text']);left.set_gid('feature_label_'+f['display_id'])
         coords='A: '+str(lo)+'-'+str(hi)+' aa' if lo!='' else 'A: no intact placement'
@@ -674,38 +750,26 @@ def unplaced_summary(features, unplaced_ids):
     counts=defaultdict(int);order=[]
     for fid in unplaced_ids:
         f=by_id.get(fid)
-        name=(f['class_label'] if f and f.get('essential_class') else architecture_label(f) if f else fid)
+        if f is None:
+            raise ValueError('Unplaced annotation is missing from the feature records')
+        name=architecture_label(f)
         if name not in counts:order.append(name)
         counts[name]+=1
     return ', '.join(n+(' x'+str(counts[n]) if counts[n]>1 else '') for n in order)
 
 
 def architecture_label(feature):
-    """Conventional feature abbreviations; never a gene-specific label rule.
-
-    An essential-class feature is labelled by its class (TM1, Kinase, DNA-binding).
-    """
-    if feature.get('essential_class'):return feature.get('class_display') or feature['class_label']
-    desc=_clean_label(feature['description'])
-    # EnsMart100 UniProt rows read "DOMAIN-Ig-like C2-type": the key is the feature type, the rest the name.
-    if feature.get('provider')=='uniprot_features' and re.match(r'^[A-Z_]{3,}-',desc):
-        desc=desc.split('-',1)[1].strip() or desc
-    signal=re.search(r'\((NLS\d*|NES\d*)\)',desc)
-    if signal:return signal[1]
-    common={'Disordered':'IDR','HMG box':'HMG','NR LBD':'LBD','NR C4-type':'C4',
-            'Antp-type hexapeptide':'Hexapeptide','Nuclear localization signal':'NLS',
-            'Homeobox; degenerate':'HD-like','Fork-head':'Forkhead',
-            'Required for mitochondrial import':'Mito. import',
-            'Mediates interaction with CHUK/IKKA and IKBKB/IKKB':'IKK-binding',
-            'Required for transcriptional activation':'Activation','Interaction with WWP1':'WWP1-binding',
-            'CRF-bd':'CRF-binding','Sperma_CUB_dom_sf':'CUB fold',
-            'C2H2-type 1':'C2H2-1','C2H2-type 2':'C2H2-2','C2H2-type 3':'C2H2-3'}
-    if desc in common:return common[desc]
-    if feature['feature_type']=='DNA binding' and desc=='Nuclear receptor':return 'DBD'
-    if desc.startswith('CBP/p300-binding'):return 'CBP/p300'
-    # Always the source name, never a bare running id: a bar must be readable without the key.
-    # Past 40 characters the name is cut with an explicit ellipsis; the full text stays in the key and tooltip.
-    return desc if len(desc)<=40 else desc[:39].rstrip()+'\u2026'
+    """Keep the source domain name intact, including for archived feature plans."""
+    if feature.get('essential_class') and not feature['essential_class'].startswith('NAMED_DOMAIN:'):
+        name = feature.get('class_display') or feature.get('class_label', '')
+        if name and not _is_feature_index(name):
+            return name
+    desc = _feature_name(feature)
+    if feature.get('provider') == 'uniprot_features' and re.match(r'^[A-Z_]{3,}-', desc):
+        desc = desc.split('-', 1)[1].strip() or desc
+    if _is_feature_index(desc):
+        raise ValueError('Missing domain name in feature annotation')
+    return {'CRF-bd': 'CRF-binding', 'Sperma_CUB_dom_sf': 'CUB domain superfamily'}.get(desc, desc)
 
 
 def render_compact_pair(pair, features, events, sequences, models, context, page_index=1, page_count=1, figure=None, figure_width=12):
@@ -724,14 +788,11 @@ def render_compact_pair(pair, features, events, sequences, models, context, page
     feature_key=lambda f:(f['feature_type'],f['description'],f['provider'])
     unique=list({feature_key(f):f for f in features}.values())
     labels_by_key={feature_key(f):architecture_label(f) for f in unique}
-    # Use the existing short feature identifier when a key cannot fit its
-    # column. Keep the complete source description in the adjacent column.
     from matplotlib.backends.backend_agg import RendererAgg
     from matplotlib.font_manager import FontProperties
     dpi=plt.rcParams['figure.dpi']
     key_renderer=RendererAgg(1,1,dpi)
-    # A key name that is wider than its column is wrapped onto more lines, never replaced by the running
-    # id (F1, F2 ...), which Nathan rejected on 2026-10-23/24 as meaningless.
+    # Wrap long names in the key without substituting an identifier.
     key_font=FontProperties(family='DejaVu Sans',weight='bold',size=8.5)
     key_width_px=.085*figure_width*dpi-4
     for f in unique:
@@ -749,7 +810,7 @@ def render_compact_pair(pair, features, events, sequences, models, context, page
         if f.get('essential_class'):color_by_key[feature_key(f)]=f['class_color']
     colors={f['display_id']:color_by_key[feature_key(f)] for f in features}
     is_essential=lambda f:bool(f.get('essential_class'))
-    bar_label=lambda f:(f.get('class_display') or f['class_label']) if is_essential(f) else architecture_label(f)
+    bar_label=architecture_label
     a,b=pair['isoform_A'],pair['isoform_B']
     # An essential class that NEITHER isoform can place is drawn on its reference protein instead of
     # being reduced to a text line (Nathan, 2026-10-25: the IKZF1 Pro-B-1 panel drew no DNA-binding bar).
@@ -780,19 +841,26 @@ def render_compact_pair(pair, features, events, sequences, models, context, page
     # scientific widths stay exact; the full literal IDs and AA offsets remain.
     key_width=max(40,int(figure_width*7.5))
     small_key_reserve={}
+    # A block narrower than 36 pt, or narrower than its own label at 7 pt (multi-gene labels carry a
+    # partner-gene prefix, e.g. CCDC144CP:E3), may push its label into the key.
+    exon_font=FontProperties(size=7)
+    def label_may_not_fit(e):
+        block_pt=(e['aa_end0']-e['aa_start0'])/max(length,1)*.56*figure_width*72
+        text_pt=key_renderer.get_text_width_height_descent(e['exon_label'],exon_font,False)[0]*72/dpi
+        return block_pt<36 or text_pt>block_pt-2
     for r in rows:
         entries=[e['exon_label']+' ['+format(e['aa_start0'],'g')+','+format(e['aa_end0'],'g')+')'
                  for e in (models[r['iso']].get('coding_exons',[]) if r['iso'] else [])
-                 if e.get('exon_label') and (e['aa_end0']-e['aa_start0'])/max(length,1)*.56*figure_width*72<36]
+                 if e.get('exon_label') and label_may_not_fit(e)]
         small_key_reserve[r['side']]=(textwrap.wrap('Small coding segments (AA offsets): '+'; '.join(entries),
                                                   width=key_width) if entries else [])
     heights=[.80+.20*r['lanes']+.15*(len(unplaced_lines[r['side']])+len(small_key_reserve[r['side']])) for r in rows]
     key_lines=[]
     for f in unique:
-        label=_clean_label(f['description'])
+        label=_feature_name(f)
         if f['provider']=='literature_construct_snapshot':label+=' [literature]'
         if is_essential(f):
-            if not f['essential_class'].startswith('NAMED_DOMAIN:'):
+            if not f['essential_class'].startswith('NAMED_DOMAIN:') and not _is_feature_index(f['class_label']):
                 label=f['class_label']+' (essential class): '+label
             label+=' ['+f['provider']+']'
         lines=textwrap.wrap(label,width=27) or [label]
@@ -833,7 +901,7 @@ def render_compact_pair(pair, features, events, sequences, models, context, page
                 patch=Rectangle((.5+exon['aa_start0'],base-body_height/2),exon['aa_end0']-exon['aa_start0'],body_height,
                     facecolor=exon['color'],edgecolor='#555555',linewidth=.25,gid='coding_exon_'+row['side'])
                 ax.add_patch(patch)
-                if 'exon_label_status' in exon and exon['exon_label_status']!='assigned':
+                if 'exon_label_status' in exon and exon['exon_label_status'] not in ('assigned','assigned_with_unannotated_sequence'):
                     raise ValueError('Unresolved AltAnalyze exon label for plotted native model: '+iso)
                 if exon.get('exon_label'):
                     rgb=tuple(int(exon['color'][i:i+2],16)/255 for i in (1,3,5))
@@ -962,9 +1030,16 @@ def run_protein_impact_plots(args):
         from ..coding_exons import load_coding_exon_map
         exon_models,exon_root,exon_manifest=load_coding_exon_map(args.coding_exon_map,base,models)
         model_index={k:dict(v,coding_exons=exon_models[k]['segments']) for k,v in model_index.items()}
+    # carried_ensg (optional protein-impact input, multi-gene runs) names the genes each model carries; without it
+    # model_genes stays None and every placement is unchanged.
+    model_genes=({r['isoform_id']:{g for g in r['carried_ensg'].split(';') if g} for r in models}
+                 if any(r.get('carried_ensg') for r in models) else None)
+    if model_genes is not None and any(not v for v in model_genes.values()):
+        raise ValueError('carried_ensg must be set for every model when it is set for one')
     plans=[];all_audit=[];all_events=[];flat=[];names=defaultdict(int)
     for pair in pairs:
-        feats,audit,events=feature_plan(pair,feature_rows,sequences,types,sources,feature_references.get(pair['gene_symbol']),essential)
+        feats,audit,events=feature_plan(pair,feature_rows,sequences,types,sources,feature_references.get(pair['gene_symbol']),essential,
+                                        model_genes)
         names[pair['gene_symbol']]+=1
         stem=re.sub(r'[^A-Za-z0-9_.-]','_',pair['gene_symbol'])+'_pair'+str(names[pair['gene_symbol']]).zfill(2)+'_protein_features'
         plans.append(dict(pair=pair,features=feats,events=events,stem=stem))

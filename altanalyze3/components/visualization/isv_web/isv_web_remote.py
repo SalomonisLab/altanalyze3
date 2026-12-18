@@ -316,6 +316,53 @@ VARIANT_SAFE_ISOFORM_COLORS = ["#7a4fb5", "#bcbd22", "#17becf", "#e7298a", "#1b1
 VARIANT_COLORS = IGV_BASE_COLORS
 VARIANT_DRAWN = ("REF", "ALT", "OTHER", "SPLICE", "DEL")
 VARIANT_CALLED = ("REF", "ALT", "OTHER")
+# An indel carries no single base: its marks take the allele-class colour, REF blue, ALT red, another indel at
+# the site gray. These are three IGV base colours, which VARIANT_SAFE_ISOFORM_COLORS already keeps away from.
+INDEL_CLASS_COLORS = {"REF": IGV_BASE_COLORS["C"], "ALT": IGV_BASE_COLORS["T"], "OTHER": IGV_BASE_COLORS["N"]}
+# Reads that miss the site but carry its allele through read-backed phasing (--variant_phased): sorted after the
+# reads with an observed allele, and drawn in a pale tint of the allele colour in the allele column at the left edge.
+VARIANT_PHASED = ("REF_PHASED", "ALT_PHASED")
+
+
+def variant_allele_color(variant, cls, base=None):
+    """Fill of an allele mark: the IGV colour of the base the read carries (SNV), or the allele-class colour
+    (indel, and a phased allele of either kind, whose colour is that of the REF or ALT allele)."""
+    if cls in VARIANT_PHASED:
+        cls = cls.split("_")[0]
+        if not variant.get("indel"):
+            base = variant["ref"] if cls == "REF" else variant["alt"]
+    if variant.get("indel"):
+        return INDEL_CLASS_COLORS.get(cls, IGV_BASE_COLORS["N"])
+    return variant["colors"].get((base or "N").upper(), variant["colors"]["N"])
+
+
+def phased_tint(hex_color, weight=0.55):
+    """The allele colour blended toward white (weight of white), as an opaque #RRGGBB: a phased allele."""
+    h = hex_color.lstrip("#")
+    rgb = [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    return "#" + "".join("{:02X}".format(int(round(c + (255 - c) * weight))) for c in rgb)
+
+
+def load_phased_alleles(path, variant):
+    """Phased-allele table (molecule_id, phased_allele REF or ALT) -> {molecule_id: 'REF' | 'ALT'}.
+    Written by altanalyze3.components.snp.phased_alleles from the read-backed phase of the allelic tests."""
+    import csv
+    out = {}
+    with open(path) as fh:
+        for r in csv.DictReader(fh, delimiter="\t"):
+            if r.get("variant_id", variant["id"]) != variant["id"]:
+                continue
+            a = r["phased_allele"]
+            if a not in ("REF", "ALT"):
+                raise ValueError("phased_allele must be REF or ALT, got {!r} in {}".format(a, path))
+            prev = out.get(r["molecule_id"])
+            if prev and prev != a:
+                raise ValueError("molecule {} has phased alleles {} and {}".format(r["molecule_id"], prev, a))
+            out[r["molecule_id"]] = a
+    print("[isv_web_remote] variant {} phased alleles: {:,} molecules from {} (REF {:,}, ALT {:,})".format(
+        variant["id"], len(out), path, sum(v == "REF" for v in out.values()), sum(v == "ALT" for v in out.values())),
+        flush=True)
+    return out
 
 
 def load_variant_alleles(path, variant_id=None, colors=None):
@@ -356,6 +403,8 @@ def load_variant_alleles(path, variant_id=None, colors=None):
                     mid, prev[0], r["allele_class"]))
         calls[mid] = (r["allele_class"], True, r.get("base", ""))
     v = dict(meta[variant_id])
+    v["indel"] = len(v["ref"]) != 1 or len(v["alt"]) != 1
+    v["phased"] = {}
     v["calls"] = {k: c for k, (c, _p, _b) in calls.items()}
     v["bases"] = {k: b.upper() for k, (_c, _p, b) in calls.items() if b}
     v["colors"] = dict(VARIANT_COLORS, **(colors or {}))
@@ -386,7 +435,8 @@ def attach_variant_alleles(res, variant, sort_by_allele=False):
     """Stamp every panel molecule with variant_class (None when the table has no row for it).
     Returns {panel condition: Counter of classes}; 'absent' counts molecules with no row."""
     from collections import Counter
-    rank = {c: i for i, c in enumerate(VARIANT_DRAWN + ("NOT_SPANNED",))}
+    rank = {c: i for i, c in enumerate(VARIANT_DRAWN + VARIANT_PHASED + ("NOT_SPANNED",))}
+    phased = variant.get("phased") or {}
     stats = OrderedDict()
     for p in res.get("panels", []):
         c = Counter()
@@ -394,9 +444,14 @@ def attach_variant_alleles(res, variant, sort_by_allele=False):
             cls = variant["calls"].get(str(m.get("isoform_id")))
             m["variant_class"] = cls
             m["variant_base"] = variant.get("bases", {}).get(str(m.get("isoform_id")))
+            # a phased allele stands in only where the read shows no allele of its own at the site
+            ph = phased.get(str(m.get("isoform_id"))) if cls not in VARIANT_CALLED else None
+            m["variant_phased"] = (ph + "_PHASED") if ph else None
             c[cls or "absent"] += 1
+            if ph:
+                c[ph + "_PHASED"] += 1
             if sort_by_allele:
-                m["_variant_rank"] = rank.get(cls, len(rank))
+                m["_variant_rank"] = rank.get(m["variant_phased"] or cls, len(rank))
         stats[p.get("condition")] = c
     return stats
 
@@ -648,7 +703,8 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
            title_gene=None, title_event=None, show_read_counts=True, show_structure_header=True,
            label_protein_length=True, dense_exon_labels=False, structure_labels_above=False,
            region=None, iso_order="length", caption=None, hide_bleeding_reads=False, bleed_tolerance=0,
-           protein_features=None, equal_panel_heights=False, fit_height=900.0, variant=None):
+           protein_features=None, equal_panel_heights=False, fit_height=900.0, variant=None,
+           keep_empty_panels=False, shared_row_scale=False):
     """Render query_reads() panels as the drawReads molecule pileup to a single-page vector PDF.
     intron_scale<1.0 shrinks intron display spans (enlarging exons); 1.0 = true genomic scale.
     font_scale multiplies EVERY font size and the label margins and header heights that depend on them,
@@ -678,7 +734,7 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
     validate_circular_payload(res)
     if protein_features and not isoform_track:
         raise ValueError('Protein architecture requires the registered isoform structure track')
-    if protein_features or equal_panel_heights:
+    if protein_features or equal_panel_heights or shared_row_scale:
         from copy import deepcopy
         res = deepcopy(res)
     if protein_features:
@@ -707,9 +763,11 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
         intron_scale = 1.0  # each locus was compressed independently, once
     if variant and locus_frames:
         raise ValueError("--variant_alleles is not supported on a multi-locus ISV")
-    panels = [p for p in res.get("panels", []) if p.get("n_molecules", 0) > 0]
+    # keep_empty_panels (opt-in): a cohort comparison keeps every group, so a group with no drawable
+    # reads stays as an empty panel with a note instead of vanishing from the figure.
+    panels = [p for p in res.get("panels", []) if keep_empty_panels or p.get("n_molecules", 0) > 0]
     gm = res.get("gene_model") or {}
-    if not panels:
+    if not any(p.get("n_molecules", 0) > 0 for p in panels):
         print("No molecules for this selection -> no PDF written.")
         return False
 
@@ -744,8 +802,8 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
         p["mol"] = sorted(p["molecules"], key=row_sort_key)
         if len(p["mol"]) > MAX_ROWS:
             p["mol"] = p["mol"][:MAX_ROWS]
-    panels = [p for p in panels if p["mol"]]
-    if not panels:
+    panels = [p for p in panels if keep_empty_panels or p["mol"]]
+    if not any(p["mol"] for p in panels):
         print("No molecules overlap --region -> no PDF written.")
         return False
 
@@ -883,12 +941,51 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
         _vchrom, _gchrom = str(variant["chrom"]), str(gm.get("chrom") or "")
         if _gchrom and _vchrom.replace("chr", "", 1) != _gchrom.replace("chr", "", 1):
             raise ValueError("variant {} is on {}, the gene model on {}".format(variant["id"], _vchrom, _gchrom))
-        if not lo <= int(variant["pos"]) <= hi:
+        _vw = max(2.5, 1.8 * FS)                          # mark width in points; one base is far narrower
+        if lo <= int(variant["pos"]) <= hi:
+            _vx = xz(int(variant["pos"]))
+        elif variant.get("phased"):
+            # the drawn isoforms miss the site; the reads still carry its allele through phasing (allele column)
+            _vx = None
+        else:
             raise ValueError("variant {} at {:,} lies outside the drawn window {:,}-{:,}".format(
                 variant["id"], int(variant["pos"]), lo, hi))
-        _vx = xz(int(variant["pos"]))
-        _vw = max(2.5, 1.8 * FS)                          # mark width in points; one base is far narrower
+        # Mark width on the reads: at most one third of the drawn width of the most-read block that holds the
+        # site, so the exon stays visible on both sides of a one-base allele. Nathan 2026-12-06, CCDC169-SOHLH2:
+        # the 99 bp exon at the site was 46 px wide at 600 dpi and the default mark covered 39 px of it, so the
+        # mark read as wider than the exon. A block narrower than the mark still clips it (per read, below).
+        _vmw = _vw
+        if _vx is not None:
+            _site_w = {}
+            for _m in all_mol:
+                for _s in _m["merged"]["exons"] + _m["merged"]["introns"]:
+                    if min(_s["a"], _s["b"]) <= int(variant["pos"]) <= max(_s["a"], _s["b"]):
+                        _w = round(abs(xz(_s["b"]) - xz(_s["a"])), 3)
+                        _site_w[_w] = _site_w.get(_w, 0.0) + float(_m.get("count") or 0)
+                        break
+            if _site_w:
+                _blk_w = max(_site_w.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                _vmw = min(_vw, max(0.6, _blk_w / 3.0))
+                print("[isv_web_remote] variant {}: block at the site {:.2f} pt wide (most reads), mark {:.2f} pt"
+                      .format(variant["id"], _blk_w, _vmw), flush=True)
 
+    # shared_row_scale (opt-in, 2026-12-10): one row height in every panel, so a group with more drawn rows
+    # draws a taller pileup and absolute differences between groups stay visible. Each panel's own scale is
+    # computed as below and the smallest one is used for all panels; no panel is expanded beyond the others.
+    _shared_scale = None
+    if shared_row_scale:
+        _scales = []
+        for p in panels:
+            if not p["mol"]:
+                continue
+            _raw = [min(ROW_CAP, max(ROW_MIN, m.get("count", 0) * READ_PX)) for m in p["mol"]]
+            _rs = sum(_raw) or 1
+            _nc = len({m.get("cluster_index", 0) for m in p["mol"]})
+            _s = min(MAXPANEL, max(_rs, _nc * 13)) / _rs
+            if min(_raw) * _s < ROW_VIS and len(p["mol"]) * ROW_VIS <= MAXPANEL:
+                _s = (len(p["mol"]) * ROW_VIS) / _rs
+            _scales.append(_s)
+        _shared_scale = min(_scales) if _scales else None
     for p in panels:
         raw = [min(ROW_CAP, max(ROW_MIN, m.get("count", 0) * READ_PX)) for m in p["mol"]]
         raw_sum = sum(raw) or 1
@@ -902,6 +999,8 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
         # does not fire and their geometry is unchanged.
         if p["mol"] and min(raw) * scale < ROW_VIS and len(p["mol"]) * ROW_VIS <= MAXPANEL:
             scale = (len(p["mol"]) * ROW_VIS) / raw_sum
+        if _shared_scale is not None:
+            scale = _shared_scale
         h, rows = 0.0, []
         for i, m in enumerate(p["mol"]):
             hh = max(0.55, raw[i] * scale)
@@ -917,7 +1016,7 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
     if equal_panel_heights and panels:
         common_height = max(p['_bodyH'] for p in panels)
         for p in panels:
-            factor = common_height / p['_bodyH']
+            factor = 1.0 if shared_row_scale else common_height / p['_bodyH']   # shared_row_scale: pad the panel, keep row heights
             for row in p['_rows']:
                 row['dy'] *= factor
                 row['h'] *= factor
@@ -1027,10 +1126,21 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
     if variant:
         # legend: IGV base colours, ref and alt first, then the other two bases; spliced/deleted is a hollow box
         _ref, _alt = variant["ref"].upper(), variant["alt"].upper()
-        _items = [("{} {}:{:,} {}>{}".format(variant["id"], variant["chrom"], int(variant["pos"]), _ref, _alt), None)]
-        _items += [("{} (ref)".format(_ref), _ref), ("{} (alt)".format(_alt), _alt)]
-        _items += [(b, b) for b in "ACGT" if b not in (_ref, _alt)]
-        _items += [("spliced/deleted at site", "SPLICE"), ("no mark: read stops before the site", None)]
+        _items = [("{} {}:{:,} {}>{}{}".format(variant["id"], variant["chrom"], int(variant["pos"]), _ref, _alt,
+                                                " (outside the drawn isoforms)" if _vx is None else ""), None)]
+        if variant.get("indel"):
+            # swatch keys: an allele class for an indel (INDEL_CLASS_COLORS); a base for an SNV (variant colours)
+            _items += [("{} (ref)".format(_ref), "REF"), ("{} (alt, {})".format(
+                _alt, "insertion" if len(_alt) > len(_ref) else "deletion"), "ALT"), ("other indel", "OTHER")]
+            _items += [("spliced at site", "SPLICE")]
+        else:
+            _items += [("{} (ref)".format(_ref), _ref), ("{} (alt)".format(_alt), _alt)]
+            _items += [(b, b) for b in "ACGT" if b not in (_ref, _alt)]
+            _items += [("spliced/deleted at site", "SPLICE")]
+        if variant.get("phased"):
+            _items += [("{} phased".format(_ref), "REF_PHASED"), ("{} phased (left column; read misses the site)".format(_alt),
+                                                                 "ALT_PHASED")]
+        _items += [("no mark: read stops before the site", None)]
         # the legend is one line across the track; its font shrinks until that line fits
         _unit = sum(0.58 * len(t) + (1.6 if k else 0.0) for t, k in _items) + 1.2 * (len(_items) - 1)
         _vfs = min(7.5 * FS, (track_x1 - track_x0) / _unit)
@@ -1041,6 +1151,10 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
             if k:
                 if k == "SPLICE":
                     rect(_x, _t_var_y - 0.4 * _vfs, 0.8 * _vfs, 0.8 * _vfs, "none", ec="#000000", lw=0.6)
+                elif k in VARIANT_PHASED:
+                    rect(_x, _t_var_y - 0.4 * _vfs, 0.8 * _vfs, 0.8 * _vfs, phased_tint(variant_allele_color(variant, k)))
+                elif variant.get("indel"):
+                    rect(_x, _t_var_y - 0.4 * _vfs, 0.8 * _vfs, 0.8 * _vfs, INDEL_CLASS_COLORS[k])
                 else:
                     rect(_x, _t_var_y - 0.4 * _vfs, 0.8 * _vfs, 0.8 * _vfs, variant["colors"][k])
                 ax.text(_x + 1.1 * _vfs, _t_var_y, t, fontsize=_vfs, ha="left", va="center", color="#1a2230")
@@ -1063,10 +1177,18 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
                 _parts.append("other {:g}".format(_vc["OTHER"]))
             _parts.append("spliced/del {:g}".format(_vc["SPLICE"] + _vc["DEL"]))
             _parts.append("no site {:g}".format(_vc["NOT_SPANNED"] + _vc["none"]))
+            if variant.get("phased"):
+                _pc = _Counter()
+                for _r in p["_rows"]:
+                    if _r["m"].get("variant_phased"):
+                        _pc[_r["m"]["variant_phased"]] += float(_r["m"].get("count") or 0)
+                _parts.append("phased {} {:g} · {} {:g}".format(variant["ref"], _pc["REF_PHASED"], variant["alt"],
+                                                               _pc["ALT_PHASED"]))
             ax.text(width - 16, top + 15 * FS, "{}: ".format(variant["id"]) + " · ".join(_parts),
                     fontsize=6.5 * FS, ha="right", va="center", color="#39434f")
-            ax.plot([_vx, _vx], [p["_y"], p["_y"] + p["_bodyH"]], color="#5a6675", linewidth=0.5,
-                    linestyle=(0, (2, 2)), zorder=0.5)
+            if _vx is not None:
+                ax.plot([_vx, _vx], [p["_y"], p["_y"] + p["_bodyH"]], color="#5a6675", linewidth=0.5,
+                        linestyle=(0, (2, 2)), zorder=0.5)
         if structure_labels_above:        # figure preset: italic, centred in the header band
             # with allele counts on the right the title moves to the left edge, so the two never collide
             ax.text(16 if variant else (track_x0 + track_x1) / 2.0, top + 15 * FS, f"{p['condition']}",
@@ -1079,6 +1201,10 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
         if show_read_counts:
             ax.text(16 + 8.5 * FS * len(str(p["condition"])) + 10, top + 15 * FS,
                     f"· {p['n_molecules']:,} reads", fontsize=9.5 * FS, va="center", color="#5a6675")
+        if not p["_rows"]:
+            ax.text((track_x0 + track_x1) / 2.0, p["_y"] + p["_bodyH"] / 2.0,
+                    "No reads drawn in this group: 0 reads of the shown isoforms after the display filters",
+                    fontsize=8 * FS, ha="center", va="center", color="#5a6675")
         cl_extent = {}
         for r in p["_rows"]:
             ci = r["m"].get("cluster_index", 0)
@@ -1126,14 +1252,35 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
                 xa, xb = xz(s["a"]), xz(s["b"])
                 rect(xa, ey, max(1.0, xb - xa), eh, color)
             draw_circular_markers(ax, m, xz, y_top + r["h"] / 2, eh, lo, hi)
-            if variant and m.get("variant_class") in VARIANT_CALLED:
-                # IGV style: the base the read carries, in its IGV colour, filling the read height
-                _b = (m.get("variant_base") or "N").upper()
-                ax.add_patch(Rectangle((_vx - _vw / 2.0, ey), _vw, eh, facecolor=variant["colors"].get(_b, variant["colors"]["N"]),
+            if variant and _vx is not None and m.get("variant_class") in VARIANT_CALLED:
+                # IGV style: the allele the read carries, filling the read height. The mark never runs past the
+                # read's own block at the site: a short exon (CCDC169-SOHLH2 E4, Nathan 2026-12-06) is narrower
+                # than the default mark, which then spilled over the intron line on both sides.
+                _mx, _mw = _vx - _vmw / 2.0, _vmw
+                for s in ins + exs:
+                    if s["a"] <= int(variant["pos"]) <= s["b"]:
+                        _sa = xz(s["a"]); _sw = max(1.0, xz(s["b"]) - _sa)
+                        if _sw < _vmw:
+                            _mw = _sw
+                            _mx = min(max(_vx - _mw / 2.0, _sa), _sa + _sw - _mw)
+                        break
+                ax.add_patch(Rectangle((_mx, ey), _mw, eh,
+                                       facecolor=variant_allele_color(variant, m.get("variant_class"), m.get("variant_base")),
                                        edgecolor="none", linewidth=0, zorder=6))
-            elif variant and m.get("variant_class") in ("SPLICE", "DEL"):
-                ax.add_patch(Rectangle((_vx - _vw / 2.0, ey), _vw, eh, facecolor="none", edgecolor="#000000",
+            elif variant and _vx is not None and m.get("variant_class") in ("SPLICE", "DEL"):
+                ax.add_patch(Rectangle((_vx - _vmw / 2.0, ey), _vmw, eh, facecolor="none", edgecolor="#000000",
                                        linewidth=min(0.6, max(0.15, eh * 0.2)), zorder=6))
+            if variant and variant.get("phased"):
+                # allele column at the left edge of the track: every read with an allele, in the full allele colour
+                # when the read carries the site (observed), in a pale tint of it when the allele comes from phasing.
+                # A tint, not a hatch: read rows are 1-2 points high and a hatch does not show at that height.
+                _cx, _cw = track_x0 - 2.0 - 2.0 * _vw, 2.0 * _vw
+                if m.get("variant_class") in ("REF", "ALT"):
+                    ax.add_patch(Rectangle((_cx, ey), _cw, eh, facecolor=variant_allele_color(
+                        variant, m.get("variant_class"), m.get("variant_base")), edgecolor="none", linewidth=0, zorder=6))
+                elif m.get("variant_phased"):
+                    ax.add_patch(Rectangle((_cx, ey), _cw, eh, facecolor=phased_tint(variant_allele_color(
+                        variant, m["variant_phased"])), edgecolor="none", linewidth=0, zorder=6))
             if m.get("read_bsj_link"):
                 from matplotlib.patches import Circle
                 joins = m.get("_exon_segments_joins") or []
@@ -1240,7 +1387,7 @@ def render(res, out_path, width=1100, intron_scale=1.0, isoform_track=False,
         ystruct = struct_top + (16 if show_structure_header else 4) * FS
         ISO_EXH_ = ISO_EXH * FS
         _geo, _ = struct_rows_geometry(len(iso_rows), FS, structure_labels_above, y0=ystruct)
-        if variant:                                   # the same guide through the structures shows which carry the site
+        if variant and _vx is not None:               # the same guide through the structures shows which carry the site
             ax.plot([_vx, _vx], [ystruct, _geo[-1][0] + ISO_EXH * FS / 2.0 + 2.0], color="#5a6675",
                     linewidth=0.5, linestyle=(0, (2, 2)), zorder=0.5)
         for _idx, m in enumerate(iso_rows):
@@ -1519,6 +1666,10 @@ def build_arg_parser():
     ap.add_argument("--width", type=int, default=1100, help="figure width in points (default 1100)")
     ap.add_argument("--equal-panel-heights", action="store_true",
                     help="Use equal pileup panel heights for cohort comparisons without sampling or changing read counts; headers retain the depth information")
+    ap.add_argument("--shared-row-scale", dest="shared_row_scale", action="store_true",
+                    help="Draw one row height in every panel so absolute differences in drawn rows between groups stay visible (cohort comparisons); default scales each panel separately")
+    ap.add_argument("--keep-empty-panels", dest="keep_empty_panels", action="store_true",
+                    help="Keep a group panel that has no drawable reads, as an empty panel with a note (cohort comparisons); default drops it")
     ap.add_argument("--intron_scale", "--intron-scale", dest="intron_scale", type=float, default=1.0,
                     help="relative INTRON display size to enlarge exons (1.0=true genomic scale; "
                          "0.5=introns at 50%%, 0.2=20%%), like isoform_structure_view --intron-scale")
@@ -1591,6 +1742,10 @@ def build_arg_parser():
                     action="store_true",
                     help="display filter: keep only reads with a base call at the variant (REF, ALT or other). "
                          "Applied after isoform selection and before --max_reads")
+    ap.add_argument("--variant_phased", "--variant-phased", dest="variant_phased", default=None,
+                    help="phased alleles (molecule_id, phased_allele REF/ALT; altanalyze3.components.snp.phased_alleles): "
+                         "reads that miss the site get their allele from read-backed phasing, drawn pale in an allele "
+                         "column at the left edge of the track; reads with an observed allele are drawn there in full colour")
     ap.add_argument("--variant_colors", "--variant-colors", dest="variant_colors", default=None,
                     help="override IGV base colours, e.g. 'A=#00C800,C=#0000C8' (bases A, C, G, T, N)")
     return ap
@@ -1665,6 +1820,7 @@ def _render_selected(a, res, out, region):
                   iso_order='given' if a.isoforms or a.render_input else 'length',
                   protein_features=a.protein_features,
                   equal_panel_heights=getattr(a, 'equal_panel_heights', False),
+                  keep_empty_panels=getattr(a, 'keep_empty_panels', False), shared_row_scale=getattr(a, 'shared_row_scale', False),
                   caption=(Path(a.caption_file).read_text().strip()
                            if getattr(a, 'caption_file', None) else None),
                   variant=getattr(a, '_variant', None))
@@ -1674,11 +1830,13 @@ def _prepare_variant(a):
     """Load --variant_alleles once into a._variant; a._variant stays None without it."""
     a._variant = None
     if not getattr(a, 'variant_alleles', None):
-        for flag in ('variant_id', 'variant_sort', 'variant_spanning_only', 'variant_colors'):
+        for flag in ('variant_id', 'variant_sort', 'variant_spanning_only', 'variant_colors', 'variant_phased'):
             if getattr(a, flag, None):
                 sys.exit('--{} requires --variant_alleles'.format(flag))
         return None
     a._variant = load_variant_alleles(a.variant_alleles, a.variant_id, parse_variant_colors(a.variant_colors))
+    if getattr(a, 'variant_phased', None):
+        a._variant["phased"] = load_phased_alleles(a.variant_phased, a._variant)
     return a._variant
 
 

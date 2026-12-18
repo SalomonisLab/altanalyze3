@@ -54,6 +54,25 @@ def verify_barcode_roster(path, source_ids):
     return len(seen)
 
 
+def verify_bulk_roster(path, source_ids):
+    """Bulk extraction names each source's single pseudo-cell bulk_barcode(source_id); the roster
+    must declare exactly that cell for every source, or no read could join its annotation."""
+    from altanalyze3.components.long_read.bulk_longread import bulk_barcode
+    with open(path) as handle:
+        declared={row[0] for row in csv.reader(handle,delimiter='\t') if row}
+    missing=[s for s in source_ids if f'{bulk_barcode(s)}.{s}' not in declared]
+    if missing:raise ValueError('Bulk roster lacks the <source_id>.<source_id> pseudo-cell for: '+str(missing))
+
+
+def write_bulk_roster(path, sources, cluster='bulk'):
+    """One <barcode>.<source_id> row per source, the format bulk_longread.write_bulk_cell_annotation writes."""
+    from altanalyze3.components.long_read.bulk_longread import bulk_barcode
+    rows=[f"{bulk_barcode(s['source_id'])}.{s['source_id']}\t{cluster}" for s in sources]
+    Path(path).parent.mkdir(parents=True,exist_ok=True)
+    Path(path).write_text('\n'.join(rows)+'\n')
+    return path
+
+
 def verify_executables(config):
     required={'samtools'} if 'oncofusion' in config['modalities'] else set()
     pins=config.get('runtime_executables',{})
@@ -91,6 +110,21 @@ def write_tsv(path, fields, rows):
         writer.writeheader()
         writer.writerows(rows)
 
+TRANS_SPLICING_MIN_TOTAL_DEFAULT = 3
+
+
+def trans_splicing_min_total(config):
+    """Reads required for a cross-chromosome catalog isoform (xchr_catalog.py).
+
+    Optional manifest key ``trans_splicing_min_total``, a positive integer. Without it the value
+    is 3, the validated stage-3/4 profile, so existing manifests behave as before.
+    """
+    value = config.get('trans_splicing_min_total', TRANS_SPLICING_MIN_TOTAL_DEFAULT)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError('trans_splicing_min_total must be a positive integer, not ' + repr(value))
+    return value
+
+
 def load_config(path):
     path = Path(path).resolve()
     config = json.loads(path.read_text())
@@ -111,6 +145,11 @@ def load_config(path):
         for key in ('bam', 'uid', 'library', 'group', 'reverse'):
             if key not in source or source[key] == '':
                 raise ValueError(f'{sid}: missing {key}')
+        if not isinstance(source.get('transient', False), bool):
+            raise ValueError(f'{sid}: transient must be true or false')
+        if source.get('transient'):
+            check_transient_source(source)
+            continue
         if not Path(source['bam']).is_file():
             raise FileNotFoundError(source['bam'])
         if not source.get('index_sha256') or not source.get('index') or not Path(source['index']).is_file():
@@ -124,8 +163,18 @@ def load_config(path):
         required.add('genome')
     if 'oncofusion' in modalities:
         required |= {'reference', 'reference_gff'}
+    if not isinstance(config.get('bulk', False), bool):
+        raise ValueError('bulk must be true or false')
+    if any(s.get('transient') for s in sources) and not (
+            config.get('bulk') is True and config.get('ledger_shards') is True and 'standard' not in modalities):
+        raise ValueError(TRANSIENT_SCOPE)
+    trans_splicing_min_total(config)
     if 'trans-splicing' in modalities:
         required |= {'reference', 'reference_gff', 'gene_symbols', 'hgnc', 'barcode_clusters', 'patients', 'expression_dir'}
+        if config.get('bulk'):
+            # Bulk libraries are one pseudo-cell each; the cell-level expression tests that read
+            # expression_dir cannot run (xchr/classify_joints.py), so the view is not required.
+            required.discard('expression_dir')
     for key in required:
         if key not in config or not Path(config[key]).exists():
             raise FileNotFoundError(f'Required {key} unavailable: {config.get(key)}')
@@ -141,6 +190,8 @@ def load_config(path):
         raise ValueError('Required reference resource hashes are missing')
     verify_reference_pins(config)
     verify_barcode_roster(config['barcode_clusters'],[s['source_id'] for s in sources])
+    if config.get('bulk'):
+        verify_bulk_roster(config['barcode_clusters'],[s['source_id'] for s in sources])
     verify_executables(config)
     if config.get('runtime_versions'):
         import importlib.metadata
@@ -150,10 +201,48 @@ def load_config(path):
     # Sources are inspected afresh at each execution boundary; receipts bind the original config.
     return config
 
-def verify_source(source):
-    if digest(source['index']) != source['index_sha256']:
+TRANSIENT_SCOPE = ('transient sources need bulk: true, ledger_shards: true and no standard modality: '
+                   'the ledger and standard stages read each BAM again, and only bulk classification reads none')
+
+
+def check_transient_source(source):
+    """A transient source's BAM is derived, extracted and deleted one source at a time, so the config
+    cannot hold its hashes. The config pins the upstream file (input_md5). Extraction measures the BAM
+    and index hashes and binds them in the source's receipts (pipeline.extract_source)."""
+    sid = source['source_id']
+    if source.get('bam_sha256') or source.get('index_sha256'):
+        raise ValueError(f'{sid}: a transient source records its BAM hashes at extraction, not in the config')
+    if not source.get('index'):
+        raise ValueError(f'{sid}: transient source needs its index path')
+    md5 = str(source.get('input_md5', ''))
+    if len(md5) != 32 or any(c not in '0123456789abcdef' for c in md5):
+        raise ValueError(f'{sid}: transient source needs the md5 of its upstream file (input_md5)')
+
+
+def receipt_source_hashes(paths):
+    """The BAM and index hashes that a transient source's extraction receipts recorded; all must agree."""
+    seen = set()
+    for path in paths:
+        inputs = json.loads(Path(path).read_text()).get('inputs', {})
+        if not inputs.get('bam') or not inputs.get('index'):
+            raise ValueError('Receipt lacks the BAM and index hashes of a transient source: ' + str(path))
+        seen.add((inputs['bam'], inputs['index']))
+    if len(seen) != 1:
+        raise ValueError('Receipts of one transient source disagree on its BAM: ' + ', '.join(map(str, paths)))
+    bam, index = seen.pop()
+    return {'bam': bam, 'index': index}
+
+
+def verify_source(source, expected=None):
+    """Re-hash the BAM and index against the config pins, or, for a transient source, against the
+    hashes its receipts recorded (expected)."""
+    if source.get('transient') and expected is None:
+        raise ValueError('A transient source is verified against its receipt hashes: ' + source['source_id'])
+    index_sha256 = source['index_sha256'] if expected is None else expected['index']
+    bam_sha256 = source['bam_sha256'] if expected is None else expected['bam']
+    if digest(source['index']) != index_sha256:
         raise ValueError('BAM index content changed: ' + source['source_id'])
-    if digest(source['bam']) != source['bam_sha256']:
+    if digest(source['bam']) != bam_sha256:
         raise ValueError('BAM content changed: ' + source['source_id'])
 
 def receipt(path, config, inputs, outputs, **extra):

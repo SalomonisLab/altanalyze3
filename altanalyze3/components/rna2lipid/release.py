@@ -17,6 +17,12 @@ HERE = Path(__file__).resolve().parent
 RELEASE_BUNDLE_PATH = HERE / "rna2lipid_hs_lung_native_log2_20261005_bundle.pkl"
 RELEASE_MANIFEST_PATH = HERE / "native_log2_release.json"
 MANIFEST_SHA256 = "4d8adc116d7de0e2abbfc10aa2d3ca1d6dac8b8f5efe544bf6af2506b6468dd7"
+PREVIOUS_SINGLE_CELL_BUNDLE_PATH = HERE / "rna2lipid_hs_lung_CPTT_v1_2_20261126_bundle.pkl"
+PREVIOUS_SINGLE_CELL_MANIFEST_PATH = HERE / "CPTT_v1_2_release.json"
+PREVIOUS_SINGLE_CELL_MANIFEST_SHA256 = "1e0a43b5c2809d4ed6ce5f4afbe4e010a5d6e9984b70e49f62ce55468c4cb453"
+SINGLE_CELL_RELEASE_BUNDLE_PATH = HERE / "rna2lipid_hs_lung_CPM_lipid_share_v1_3_20261203_bundle.pkl"
+SINGLE_CELL_MANIFEST_PATH = HERE / "CPM_lipid_share_v1_3_release.json"
+SINGLE_CELL_MANIFEST_SHA256 = "00ce8ca8b227927b6806573b4c45446afdea01e3bdd712f137685d2f3c681b7f"
 
 
 def file_sha256(path):
@@ -33,13 +39,34 @@ def release_manifest():
     return json.loads(RELEASE_MANIFEST_PATH.read_text())
 
 
+def single_cell_release_manifest():
+    if file_sha256(SINGLE_CELL_MANIFEST_PATH) != SINGLE_CELL_MANIFEST_SHA256:
+        raise ValueError("CPTT single-cell release manifest changed after review.")
+    return json.loads(SINGLE_CELL_MANIFEST_PATH.read_text())
+
+
+def previous_single_cell_release_manifest():
+    if file_sha256(PREVIOUS_SINGLE_CELL_MANIFEST_PATH) != PREVIOUS_SINGLE_CELL_MANIFEST_SHA256:
+        raise ValueError("The historical CPTT release manifest changed after review.")
+    return json.loads(PREVIOUS_SINGLE_CELL_MANIFEST_PATH.read_text())
+
+
 def exact_identifiers(expected, actual, label):
     if list(actual) != list(expected) or len(set(actual)) != len(actual):
         raise ValueError(f"{label} differs from the complete approved release; do not discard or intersect identities.")
 
 
 def verify_release_bundle(path, bundle):
-    manifest = release_manifest()
+    if Path(path).resolve() == RELEASE_BUNDLE_PATH.resolve():
+        manifest = release_manifest()
+    elif (Path(path).resolve() == SINGLE_CELL_RELEASE_BUNDLE_PATH.resolve()
+            or file_sha256(path) == single_cell_release_manifest()['bundle_sha256']):
+        manifest = single_cell_release_manifest()
+    elif (Path(path).resolve() == PREVIOUS_SINGLE_CELL_BUNDLE_PATH.resolve()
+          or file_sha256(path) == previous_single_cell_release_manifest()['bundle_sha256']):
+        manifest = previous_single_cell_release_manifest()
+    else:
+        manifest = release_manifest()
     if file_sha256(path) != manifest["bundle_sha256"]:
         raise ValueError("The default lipid bundle is not the exact validated release.")
     for key, label in [("X_columns", "RNA inputs"), ("Y_columns", "Lipid outputs"),

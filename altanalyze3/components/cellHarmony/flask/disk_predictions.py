@@ -24,15 +24,18 @@ class PredictionWriter:
             uns['log_base'] = log_base
         self.encoding = (None if self.expression_scale == 'log2' and 'log_pseudocount' not in uns
                          else prediction_encoding(SimpleNamespace(uns=uns)))
+        self.positive_lipid = (self.expression_scale == 'log2p1' and
+                               uns.get('prediction_target_scale') == 'native_relative_log2')
+        self.dtype = np.float64 if self.positive_lipid else np.float32
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         shape = (len(obs), len(var))
-        skeleton = ad.AnnData(X=sp.csr_matrix(shape, dtype=np.float32),
+        skeleton = ad.AnnData(X=sp.csr_matrix(shape, dtype=self.dtype),
                              obs=obs.copy(), var=var.copy(), uns=uns, obsm=obsm)
         skeleton.write_h5ad(self.path, compression=compression)
         self.handle = h5py.File(self.path, 'r+')
         del self.handle['X']
-        self.x = self.handle.create_dataset('X', shape=shape, dtype=np.float32,
+        self.x = self.handle.create_dataset('X', shape=shape, dtype=self.dtype,
                                             chunks=(min(256, max(1, shape[0])), min(512, max(1, shape[1]))),
                                             compression=compression)
         self.x.attrs.update({'encoding-type': 'array', 'encoding-version': '0.2.0'})
@@ -41,14 +44,16 @@ class PredictionWriter:
         self.position = 0
 
     def _linear(self, values):
-        linear = inverse_predictions(values, self.encoding).astype(np.float32)
-        if not np.isfinite(linear).all() or (self.encoding[1] is not None and self.encoding[2] == 0 and np.any(linear <= 0)):
+        linear = inverse_predictions(values, self.encoding).astype(self.dtype)
+        if not np.isfinite(linear).all() or ((self.positive_lipid or (self.encoding[1] is not None and self.encoding[2] == 0)) and np.any(linear <= 0)):
             raise ValueError('Abundance export overflow/underflow; do not clip or fill predictions')
         return linear
 
     def append(self, values):
-        values = np.asarray(values, dtype=np.float32)
-        if self.expression_scale == 'native_relative_log2':
+        values = np.asarray(values, dtype=self.dtype)
+        if self.positive_lipid and np.any(values <= 0):
+            raise ValueError('Lipid expression must remain positive; do not clip or fill predictions')
+        if self.expression_scale == 'native_relative_log2' or self.positive_lipid:
             if not np.isfinite(values).all():
                 raise ValueError('Nonfinite native-log2 predictions; do not silently fill values')
         else:
@@ -59,7 +64,7 @@ class PredictionWriter:
         self.x[self.position:end] = values
         if self.encoding is not None and self.counts is None and self.expression_scale != 'linear':
             self.counts = self.handle.create_dataset('layers/counts', shape=self.x.shape,
-                                                     dtype=np.float32, chunks=self.x.chunks,
+                                                     dtype=self.dtype, chunks=self.x.chunks,
                                                      compression=self.x.compression)
             self.counts.attrs.update({'encoding-type': 'array', 'encoding-version': '0.2.0'})
             for start in range(0, self.position, 256):

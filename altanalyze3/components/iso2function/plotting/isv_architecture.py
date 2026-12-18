@@ -11,7 +11,7 @@ import json
 import math
 from pathlib import Path
 
-from .protein_features import (architecture_features, architecture_label, reference_architecture,
+from .protein_features import (_is_feature_index, architecture_features, architecture_label, reference_architecture,
                                unplaced_summary)
 
 PALETTE = ('#4477AA', '#EE6677', '#228833', '#AA3377', '#66CCEE', '#CCBB44',
@@ -44,7 +44,7 @@ def load_architectures(directory):
         model = models.setdefault(iid, dict(meta, coding_exons=[]))
         if any(model[k] != v for k, v in meta.items()):
             raise ValueError('Conflicting native protein metadata: ' + iid)
-        if row['exon_label_status'] != 'assigned' or not row['exon_label']:
+        if row['exon_label_status'] not in ('assigned', 'assigned_with_unannotated_sequence') or not row['exon_label']:
             raise ValueError('Unresolved AltAnalyze exon label: ' + iid)
         model['coding_exons'].append(dict(start=float(row['aa_start0']), end=float(row['aa_end0']),
                                           color=row['color'], label=row['exon_label']))
@@ -59,6 +59,24 @@ def load_architectures(directory):
     return dict(schema=SCHEMA, root=str(root.resolve()), plans=plans, models=models,
                 manifest_sha256=_sha(root / 'figure_manifest.json'),
                 source_manifest_sha256=manifest['source_manifest_sha256'], selection=manifest['selection'])
+
+
+def _collapse_duplicate_features(features):
+    """Draw each distinct (label, segments, partial, essential class) once (2026-12-10).
+
+    One motif projected from several reference proteins of the same gene family gives identical bars at
+    identical positions; CASP5/CASP4 drew 53 'Protease' rows that fell on 2 positions. The first row of
+    each identical group is drawn; the others are listed in its merged_feature_ids. Rows that differ in
+    label, position, partial status or essential class are all kept, so no feature position is lost.
+    """
+    kept, index = [], {}
+    for f in features:
+        key = (f['label'], tuple(tuple(s) for s in f['segments']), bool(f['partial']), f.get('essential_class', ''))
+        if key in index:
+            kept[index[key]].setdefault('merged_feature_ids', []).append(f['feature_id'])
+            continue
+        index[key] = len(kept); kept.append(f)
+    return kept
 
 
 def select_tracks(bundle, isoforms, gene_symbol=None):
@@ -87,6 +105,7 @@ def select_tracks(bundle, isoforms, gene_symbol=None):
                         label=architecture_label(f), description=f['description'], provider=f['provider'],
                         reference_protein=f['reference_protein'], segments=item['segments'], partial=item['partial'],
                         essential_class=f.get('essential_class', ''), class_color=f.get('class_color', '')))
+                features = _collapse_duplicate_features(features)
                 candidates.append(dict(features=features, unplaced=unplaced, gene_symbol=pair['gene_symbol'],
                                        unplaced_text=unplaced_summary(plan['features'], unplaced)))
         if not candidates or any(c != candidates[0] for c in candidates[1:]):
@@ -127,10 +146,10 @@ def select_tracks(bundle, isoforms, gene_symbol=None):
     return tracks
 
 
-def _text_width(text, size):
+def _text_width(text, size, weight='normal'):
     from matplotlib.textpath import TextPath
     from matplotlib.font_manager import FontProperties
-    return TextPath((0, 0), text, size=size, prop=FontProperties(family='DejaVu Sans')).get_extents().width
+    return TextPath((0, 0), text, size=size, prop=FontProperties(family='DejaVu Sans', weight=weight)).get_extents().width
 
 
 def layout_tracks(tracks, width, font_scale=1.0):
@@ -153,16 +172,22 @@ def layout_tracks(tracks, width, font_scale=1.0):
         # Essential classes pack first (lane nearest the backbone) and are drawn last (on top).
         for f in sorted(track['features'], key=lambda f: (0 if f.get('essential_class') else 1, f['segments'][0][0], f['segments'][-1][1], f['feature_id'])):
             a, b = f['segments'][0][0] - 1, f['segments'][-1][1]
+            if not f['label'].strip() or _is_feature_index(f['label']):
+                raise ValueError('Missing domain name in cached ISV track')
             label = f['label'] + (' (partial)' if f['partial'] else '')
             center = (a + b) * scale / 2
-            half = _text_width(label, fs) / 2 + 3
+            # Measure at the drawn weight: essential labels are drawn bold (below).
+            half = _text_width(label, fs, 'bold' if f.get('essential_class') else 'normal') / 2 + 3
             cx = max(half, min(width - half, center))
             left, right = min(a * scale, cx - half), max(b * scale, cx + half)
             lane = next((i for i, last in enumerate(lanes) if left > last + 5), len(lanes))
             if lane == len(lanes): lanes.append(right)
             else: lanes[lane] = right
             packed.append((f, label, a, b, cx, lane))
-        lane_height = 15 * font_scale
+        # 2026-12-10: a label is drawn bottom-aligned (its box includes descenders, about 1.17 x its size). At 15 pt lanes with the
+        # label 1.5 pt above its own bar, the label top ran about 2.4 pt into the bar of the lane above (PPBP/PF4), so a label read as
+        # belonging to the wrong bar. 17 pt lanes with the label 1 pt above its bar leave about 2 pt between label and upper bar.
+        lane_height = 17 * font_scale
         base = y + max(1, len(lanes)) * lane_height
         for f, label, a, b, cx, lane in sorted(packed, key=lambda x: 1 if x[0].get('essential_class') else 0):
             fy = base - (lane + 1) * lane_height
@@ -172,7 +197,7 @@ def layout_tracks(tracks, width, font_scale=1.0):
             rect(a * scale, fy + 2 * font_scale, (b - a) * scale, 4.5 * font_scale, f['color'],
                  role='protein_feature', feature_id=f['feature_id'], isoform_id=track['isoform_id'], tooltip=tip,
                  essential=bool(f.get('essential_class')))
-            text(cx, fy - 1.5 * font_scale, label, anchor='middle', role='feature_label',
+            text(cx, fy + 1.0 * font_scale, label, anchor='middle', role='feature_label',
                  weight='bold' if f.get('essential_class') else 'normal')
         body_height = 12 * font_scale
         if not track['coding_exons']:
@@ -226,11 +251,14 @@ def layout_tracks(tracks, width, font_scale=1.0):
             text(0, y, line, size=fs, role='small_exon_key')
             y += 12*font_scale
         if track['unplaced']:
-            # Wrap the list to the track width; every id stays on the figure.
+            # A legacy cache may only have lookup keys. Never display those as names.
+            names = track.get('unplaced_text', '')
+            if not names.strip() or any(_is_feature_index(n.split(' x')[0]) for n in names.split(', ')):
+                raise ValueError('Missing domain name in unplaced ISV annotations')
             size = 6*font_scale
             head = 'Unplaced annotations:'
             lines, line = [], head
-            for ident in (track.get('unplaced_text') or ', '.join(track['unplaced'])).split(', '):
+            for ident in names.split(', '):
                 candidate = line + ' ' + ident + ','
                 if _text_width(candidate, size) > width and line != head:
                     lines.append(line.rstrip(',')); line = '    ' + ident + ','

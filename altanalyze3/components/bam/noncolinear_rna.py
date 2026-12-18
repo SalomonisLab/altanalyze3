@@ -493,12 +493,15 @@ def main():
     p.add_argument('--barcode-tags', default='CB')
     p.add_argument('--molecule-tag', default='zm')
     p.add_argument('--ts-read-relative', action='store_true')
+    p.add_argument('--bulk-barcode', default=None,
+                   help='BULK long-read mode: barcode assigned to reads that carry none of --barcode-tags '
+                        '(bulk PacBio/ONT BAMs have no CB tag). Use the library name; omit for single-cell.')
     p.add_argument('--regions', default=None, help='tests only: comma-separated chrom:start-end (1-based)')
     args = p.parse_args()
     _, stats = extract_noncolinear(args.bam, args.gene_model, args.genome_fasta, args.output_prefix, args.library,
                                    min_mapq=args.min_mapq, barcode_tags=[t for t in args.barcode_tags.split(',') if t],
                                    molecule_tag=args.molecule_tag, ts_read_relative=args.ts_read_relative,
-                                   regions=_parse_regions(args.regions))
+                                   default_barcode=args.bulk_barcode, regions=_parse_regions(args.regions))
     print(json.dumps(stats, indent=1, default=str))
 
 

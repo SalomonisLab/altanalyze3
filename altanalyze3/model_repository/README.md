@@ -1,3 +1,5 @@
+> **Lung CPTT v1.2 is held as an uncommitted candidate pending extrapolation review; it has not been published or installed in the served databases.** [Review](models/rna2lipid/v1.2/lung/evaluations/CellRef2/EXTRAPOLATION_REVIEW.md).
+
 # scALABLE imputation models
 
 Models are organized by **modality → version → tissue/species**. Open a modality to
@@ -5,7 +7,7 @@ compare versions, then select the variant appropriate for your analysis.
 
 | Modality | Available versions | Current defaults |
 | --- | --- | --- |
-| [rna2lipid](models/rna2lipid/README.md) | v1.0, v1.1 | Lung **v1.1**; AML **v1.0** |
+| [rna2lipid](models/rna2lipid/README.md) | v1.0, v1.1, v1.2 | Lung single-cell **v1.2 CPTT**; AML **v1.0** |
 | [rna2metabolite](models/rna2metabolite/README.md) | v1.0, v1.1 | AML **v1.1** |
 | [rna2adt](models/rna2adt/README.md) | v1.0 | Human bone marrow, human lung, mouse **v1.0** |
 | [rna2grn](models/rna2grn/README.md) | v1.0 | Leukemia and lung **v1.0** |
@@ -18,7 +20,9 @@ models/
       lung/           # previous lung model
       aml/            # current AML model
     v1.1/
-      lung/           # current lung model
+      lung/           # CPM bulk internal evaluation object
+    v1.2/
+      lung/           # CPTT single-cell default
   rna2metabolite/
     v1.0/aml/         # previous AML model
     v1.1/aml/         # current NA30 AML model
@@ -35,9 +39,21 @@ models/
 ```
 
 Each model directory contains a readable `README.md` with downloads and a `model.json`
-with the full identity, file hashes, method records and provenance. Model artifacts are
-attached to modality releases such as **rna2lipid-v1.1** and **rna2metabolite-v1.1**.
+with the full identity, file hashes, method records and provenance. Exact lung model
+artifacts are now also stored under `artifacts/sha256/<hash>/`. Earlier artifacts
+are attached to modality releases such as **rna2lipid-v1.1** and **rna2metabolite-v1.1**.
+CPTT v1.2 is stored as a content-addressed artifact in this model repository. Application and online website deployment are separate from model-repository publication.
 [Current model defaults](models/current.json) also have a machine-readable index.
+
+## Lung model selection and history
+
+[Select the separate CPTT and CPM objects](models/rna2lipid/MODEL_SELECTION.md).
+CPTT v1.2 is the standard single-cell object; CPM v1.1 is internal bulk evaluation only.
+Version cards contain the exact pickle path/hash, ordered gene/lipid/sample rosters,
+RNA and lipid scales, training source/code hashes, and independent IPF evaluation tables.
+`deployment_events.json` records dated local configuration changes, while per-run
+provenance identifies the actual artifact and inference code used for each output.
+Historical running-service activation dates without evidence remain unknown.
 
 ## Version rules
 

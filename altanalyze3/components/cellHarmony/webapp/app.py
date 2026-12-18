@@ -29,9 +29,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from .plot_payload import compact_plot_payload
+from .umap_density import mapped_cell_density, RED_DENSITY_COLORS, REFERENCE_GREY
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
+from altanalyze3.components.fastComm.network_plot import annotate_pair_visual_weights
 from altanalyze3.components.cellHarmony.flask import pipeline as pipeline_mod
 from altanalyze3.components.cellHarmony.flask.job_manager import JobStore
 from altanalyze3.components.cellHarmony.flask.tasks import JobRunner
@@ -3110,43 +3112,11 @@ def _fastcomm_pair_records(scores: pd.DataFrame, *, limit: int = 35) -> List[Dic
 
 
 def _annotate_fastcomm_pair_visual_weights(pair_rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
-    if not pair_rows:
-        return []
-    totals = [float(row.get("total_score", 0.0) or 0.0) for row in pair_rows]
-    min_total = min(totals)
-    max_total = max(totals)
-    denom = max_total - min_total
-    count = len(pair_rows)
-    weighted_rows: List[Dict[str, object]] = []
-    for index, row in enumerate(pair_rows):
-        total_score = float(row.get("total_score", 0.0) or 0.0)
-        score_norm = ((total_score - min_total) / denom) if denom > 1e-12 else 0.0
-        rank_norm = 1.0 if count <= 1 else 1.0 - (index / float(count - 1))
-        visual_norm = score_norm if denom > 1e-12 else rank_norm
-        if denom > 1e-12:
-            visual_norm = 0.8 * score_norm + 0.2 * rank_norm
-        weight = 2.0 + 12.0 * visual_norm
-        edge_opacity = 0.3 + 0.65 * visual_norm
-        weighted_rows.append(
-            {
-                **row,
-                "visual_norm": float(visual_norm),
-                "weight": float(weight),
-                "edge_opacity": float(edge_opacity),
-            }
-        )
-    return weighted_rows
+    return annotate_pair_visual_weights(pair_rows)
 
 
 def _scale_fastcomm_pair_visual_weights(pair_rows: List[Dict[str, object]], scale: tuple[float, float]) -> List[Dict[str, object]]:
-    # One fixed total_score range for several plots, so the same width means the same strength in each.
-    low, high = float(scale[0]), float(scale[1])
-    weighted: List[Dict[str, object]] = []
-    for row in pair_rows:
-        total = float(row.get("total_score", 0.0) or 0.0)
-        norm = min(1.0, max(0.0, (total - low) / (high - low))) if high - low > 1e-12 else 1.0
-        weighted.append({**row, "visual_norm": norm, "weight": 2.0 + 12.0 * norm, "edge_opacity": 0.3 + 0.65 * norm})
-    return weighted
+    return annotate_pair_visual_weights(pair_rows, scale=scale)
 
 
 def _build_fastcomm_network_elements(
@@ -4766,6 +4736,7 @@ def _build_umap_payload(
     compact: bool = False,
     sample_field_override: str = "",
     include_frequency_counts: bool = False,
+    include_density: bool = False,
 ) -> Dict[str, List[Dict]]:
     cache_entry = _get_expression_cache(app, meta, modality=modality)
     obs_names = cache_entry["obs_names"]
@@ -4793,6 +4764,11 @@ def _build_umap_payload(
         color_by=resolved_color_by, coords_key=resolved_coords, x_field=resolved_x, y_field=resolved_y)
     display_mask = _apply_display_filter_mask(cache_entry, display_filters)
 
+    density_values, density_info = None, {}
+    if include_density:
+        placed = display_mask & np.isfinite(umap_x) & np.isfinite(umap_y)
+        density_values, density_info = mapped_cell_density(
+            np.asarray(umap_x)[placed], np.asarray(umap_y)[placed], parent_context["coordinate_bounds"])
     if compact:
         from .plot_payload import plot_columns
         selected = np.flatnonzero(display_mask & np.isfinite(umap_x) & np.isfinite(umap_y))
@@ -4804,6 +4780,8 @@ def _build_umap_payload(
             "x": np.asarray(umap_x, dtype=float)[selected],
             "y": np.asarray(umap_y, dtype=float)[selected],
         })
+        if density_values is not None and len(selected):
+            query_points["columns"]["density_percent"] = density_values.tolist()
         n_drawn = len(selected)
     else:
         query_points = [
@@ -4824,6 +4802,9 @@ def _build_umap_payload(
             )
             if keep and _is_finite_number(x) and _is_finite_number(y)
         ]
+        if density_values is not None:
+            for point, value in zip(query_points, density_values):
+                point["density_percent"] = float(value)
         n_drawn = len(query_points)
 
     # The reference atlas is drawn behind the query only while both choices are
@@ -4833,8 +4814,13 @@ def _build_umap_payload(
     reference_points = []
     analysis_mode = meta.get("analysis_mode", "supervised")
     reference_coordinates = (resolved_coords == "X_umap_supervised" if analysis_mode == "both"
-                             else analysis_mode == "supervised" and not resolved_coords)
-    ref_adata = (None if (resolved_color_by or not reference_coordinates or resolved_x)
+                             else analysis_mode == "supervised" and (not resolved_coords or
+                                  include_density and resolved_coords == cache_entry.get("default_coords_key")))
+    # The density view's default X/Y selectors name the same native atlas
+    # coordinates, not an unrelated metadata frame. Keep that atlas visible.
+    density_native_axes = include_density and (resolved_x, resolved_y) == UMAP_AXIS_FIELDS
+    blocked_axes = bool(resolved_x and not density_native_axes)
+    ref_adata = (None if (resolved_color_by or not reference_coordinates or blocked_axes)
                  else _load_reference_adata(app, meta))
     if ref_adata is not None:
         ref_cluster_key = meta.get("reference_cluster_key") or meta.get("cluster_key")
@@ -4861,7 +4847,8 @@ def _build_umap_payload(
                                      "population": np.asarray(populations)[display_mask]})
                         .value_counts().rename("cells").reset_index().to_dict("records")
                         if (meta.get("analysis_mode") == "both" or include_frequency_counts) and sample_labels is not None else None)
-    return {**parent_context, "reference": reference_points, "query": query_points,
+    return {**parent_context, **({"density": density_info} if include_density else {}),
+            "reference": reference_points, "query": query_points,
             "frequency_counts": frequency_counts,
             "sample_field": sample_field,
             "color_by": resolved_color_by,
@@ -4883,7 +4870,7 @@ def _build_umap_payload(
             "n_points_drawn": n_drawn,
             "n_dropped_no_coordinate": max(0, n_kept - n_drawn),
             "unplaced_population_counts": {str(key): int(count) for key, count in unplaced_counts.items()},
-            "reference_hidden": bool(resolved_color_by or not reference_coordinates or resolved_x)}
+            "reference_hidden": bool(resolved_color_by or not reference_coordinates or blocked_axes)}
 
 
 def _reference_entry_for_meta(meta: Dict) -> Dict:
@@ -5895,27 +5882,32 @@ def _render_umap_pdf(payload: Dict[str, List[Dict]], mode: str) -> io.BytesIO:
             ax.scatter(
                 [p["x"] for p in payload["reference"]],
                 [p["y"] for p in payload["reference"]],
-                s=4,
-                c="#94a3b8",
-                linewidths=0,
-                label="Reference",
+                s=2, c=REFERENCE_GREY, alpha=.45,
+                linewidths=0, rasterized=True,
             )
         if payload["query"]:
-            ax.scatter(
-                [p["x"] for p in payload["query"]],
-                [p["y"] for p in payload["query"]],
-                s=4,
-                c="#f97316",
-                linewidths=0,
-                label="Query",
-            )
-        ax.legend(frameon=False)
-        ax.set_title("UMAP broad")
+            from matplotlib.colors import LinearSegmentedColormap
+            points = payload["query"]
+            values = ([p["density_percent"] for p in points] if payload.get("density") else
+                      mapped_cell_density([p["x"] for p in points], [p["y"] for p in points],
+                                          payload.get("coordinate_bounds"))[0])
+            order = np.argsort(values, kind="stable")
+            colors = LinearSegmentedColormap.from_list("mapped_density", RED_DENSITY_COLORS)
+            scatter = ax.scatter(np.asarray([p["x"] for p in points])[order],
+                np.asarray([p["y"] for p in points])[order], s=4,
+                c=np.asarray(values)[order], cmap=colors, vmin=0, vmax=max(float(np.max(values)), 1e-12),
+                linewidths=0, rasterized=True)
+            fig.colorbar(scatter, ax=ax, shrink=.6, pad=.025).set_label("Local mapped-cell density (%)")
+        ax.set_title("Mapped-cell density")
+        ax.set_axis_off()
+        fig.text(.5, .02, f"{len(payload['query']):,} mapped cells; {len(payload['reference']):,} reference atlas cells (grey).\n"
+                 "Red shows the Gaussian-smoothed fraction of displayed mapped cells per fixed-grid bin.",
+                 ha="center", fontsize=8)
     if mode != "frequency":
         _square_umap_axes(ax, [payload["reference"], payload["query"]], payload.get("coordinate_bounds"))
         ax.set_xlabel("UMAP1")
         ax.set_ylabel("UMAP2")
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, .06, 1, 1) if mode not in {"cluster", "frequency"} else None)
     buf = io.BytesIO()
     fig.savefig(buf, format="pdf", bbox_inches="tight")
     plt.close(fig)
@@ -6581,6 +6573,21 @@ def create_app(test_config: dict | None = None) -> FastAPI:
     async def meta_species():
         return JSONResponse(_load_reference_registry(app))
 
+    @app.get("/api/meta/lung-lipid-model")
+    def lung_lipid_model():
+        """Identify the actual installed single-cell artifact without inference."""
+        from altanalyze3.components.rna2lipid.release import (
+            single_cell_release_manifest, SINGLE_CELL_RELEASE_BUNDLE_PATH, file_sha256)
+        from altanalyze3.components.model_registry import describe_model
+        manifest = single_cell_release_manifest()
+        if file_sha256(SINGLE_CELL_RELEASE_BUNDLE_PATH) != manifest['bundle_sha256']:
+            raise HTTPException(status_code=503, detail="Installed lung lipid model differs from the approved release")
+        return {**describe_model('rna2lipid', {'bundle': SINGLE_CELL_RELEASE_BUNDLE_PATH}),
+                'release_id': manifest['release_id'], 'model_version': manifest['model_version'],
+                'model_object_class': manifest['model_object_class'],
+                'RNA_input_scale': manifest['RNA_input_scale'],
+                'target_scale': manifest['target_scale'], 'lipid_outputs': len(manifest['Y_columns'])}
+
     @app.get("/api/meta/reference-preview")
     def reference_preview(species: str = Query(...), reference: str = Query(...)):
         return JSONResponse(_build_reference_preview_payload(app, species, reference))
@@ -6978,6 +6985,7 @@ def create_app(test_config: dict | None = None) -> FastAPI:
         x_field: str = Query(""),
         y_field: str = Query(""),
         compact: bool = Query(False),
+        density: bool = Query(False),
     ):
         store, _ = _job_resources(app)
         if not store.job_exists(job_id):
@@ -6988,7 +6996,7 @@ def create_app(test_config: dict | None = None) -> FastAPI:
             payload = _build_umap_payload(
                 app, meta, modality=modality, display_filters=display_filters,
                 color_by=color_by, coords_key=coords,
-                x_field=x_field, y_field=y_field, compact=compact is True)
+                x_field=x_field, y_field=y_field, compact=compact is True, include_density=density is True)
             return JSONResponse(compact_plot_payload(payload) if compact is True else payload)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -7390,7 +7398,9 @@ def create_app(test_config: dict | None = None) -> FastAPI:
         meta = store.get_job(job_id)
         display_filters = _display_filter_specs(filter1_field, filter1_values, filter2_field, filter2_values)
         try:
-            payload = _build_umap_payload(app, meta, modality=modality, display_filters=display_filters)
+            payload = _build_umap_payload(app, meta, modality=modality, display_filters=display_filters,
+                include_density=mode == "relative",
+                coords_key="X_umap_supervised" if mode == "relative" and meta.get("analysis_mode") == "both" else "")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:

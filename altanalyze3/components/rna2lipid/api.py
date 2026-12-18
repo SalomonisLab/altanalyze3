@@ -28,9 +28,12 @@ import pickle
 
 
 # Promoted, complete-panel native-log2 model. The prior bundle stays byte intact.
-from .release import RELEASE_BUNDLE_PATH, verify_release_bundle
+from .release import (RELEASE_BUNDLE_PATH, SINGLE_CELL_RELEASE_BUNDLE_PATH, PREVIOUS_SINGLE_CELL_BUNDLE_PATH,
+                      previous_single_cell_release_manifest, verify_release_bundle,
+                      single_cell_release_manifest, release_manifest)
 
-DEFAULT_BUNDLE_PATH = RELEASE_BUNDLE_PATH
+DEFAULT_BUNDLE_PATH = SINGLE_CELL_RELEASE_BUNDLE_PATH
+BULK_EVALUATION_BUNDLE_PATH = RELEASE_BUNDLE_PATH
 PREVIOUS_BUNDLE_PATH = Path(__file__).with_name("rna2lipid_hs_lung_lipidwise_bundle.pkl")
 
 # Prior lung bundle. Single MultiTaskElasticNetCV over all lipids. Kept for
@@ -210,7 +213,13 @@ class Rna2LipidBundle:
             bundle.get("metadata") or {}
         )
 
-        if bundle_path.resolve() == DEFAULT_BUNDLE_PATH.resolve():
+        artifact_sha = provenance['artifacts']['bundle']['sha256']
+        single_sha = single_cell_release_manifest()['bundle_sha256']
+        bulk_sha = release_manifest()['bundle_sha256']
+        previous_single = (bundle_path.resolve() == PREVIOUS_SINGLE_CELL_BUNDLE_PATH.resolve()
+                           or artifact_sha == previous_single_cell_release_manifest()['bundle_sha256'])
+        if (bundle_path.resolve() in {DEFAULT_BUNDLE_PATH.resolve(), BULK_EVALUATION_BUNDLE_PATH.resolve()}
+                or artifact_sha in {single_sha, bulk_sha} or previous_single):
             release = verify_release_bundle(bundle_path, bundle)
             # The source pickle is retained byte-for-byte, including its old
             # candidate labels. Promotion is recorded in the release manifest.
@@ -220,6 +229,14 @@ class Rna2LipidBundle:
                             target_scale=release["target_scale"],
                             linear_inverse=release["linear_inverse"],
                             BH_policy=release["BH_policy"])
+            is_single_cell = artifact_sha == single_sha or previous_single
+            metadata.update(
+                model_object_class="lung_single_cell_CPTT" if is_single_cell else "lung_bulk_CPM_evaluation",
+                model_version=release.get("model_version", "v1.2" if previous_single else "v1.1"),
+                RNA_input_scale=release.get("RNA_input_scale", "log2(CPM + 1)"),
+                RNA_normalization_target_sum=release.get("RNA_normalization_target_sum", 10000 if previous_single else 1000000),
+                require_complete_RNA_inputs=artifact_sha == single_sha,
+                intended_use="single_cell_default" if is_single_cell else "bulk_internal_evaluation_only")
 
         # Preserve useful metadata from newer bundles.
         for key in (
@@ -243,7 +260,10 @@ class Rna2LipidBundle:
                     bundle[key],
                 )
 
-        bundle = cls(
+        bundle_cls = {"lung_single_cell_CPTT": LungSingleCellLipidBundle,
+                      "lung_bulk_CPM_evaluation": LungBulkEvaluationLipidBundle}.get(
+                          metadata.get("model_object_class"), cls)
+        bundle = bundle_cls(
             bundle_path=bundle_path,
             model=bundle.get("model"),
             models=bundle.get("models"),
@@ -285,11 +305,49 @@ class Rna2LipidBundle:
 
         if self.metadata:
             info["metadata"] = self.metadata
+        if self.metadata.get('target_scale') == 'native_relative_log2':
+            from .output_scale import cptt_metadata
+            info['delivered_expression'] = cptt_metadata()
+            info['internal_fitted_target_scale'] = 'native_relative_log2'
 
         return info
 
         
-    def predict_from_dataframe(self, expression: pd.DataFrame) -> PredictionResult:
+    def _finish_prediction(self, predicted, summary, output_space):
+        """Keep fitted target values internal; declare the delivered lipid space."""
+        native = self.metadata.get("target_scale") == "native_relative_log2"
+        selected = output_space or ("log2p1" if native else "model")
+        summary["model_target_scale"] = self.metadata.get("target_scale", "legacy_log2")
+        if selected != "model":
+            if not native:
+                raise ValueError("The selected bundle's lipid inverse is not declared; do not guess its output transform.")
+            from .output_scale import native_to_cptt, cptt_metadata
+            values = native_to_cptt(predicted.to_numpy())
+            summary.update(cptt_metadata())
+            if selected == "log2p1":
+                values = np.log1p(values) / np.log(2.)
+            elif selected == "linear":
+                summary.update(expression_scale="linear", log_pseudocount=0.,
+                               abundance_units="lipid CPTT across the complete 202-lipid panel")
+            else:
+                raise ValueError("Lipid output_space must be 'log2p1', 'linear', or explicit internal 'model'.")
+            predicted = pd.DataFrame(values,index=predicted.index,columns=predicted.columns)
+            summary["prediction_scale"] = summary["expression_scale"]
+        summary["output_space"] = selected
+        summary["output_rows"] = len(predicted)
+        return PredictionResult(predictions=predicted, summary=summary)
+
+    def _mean_prediction_groups(self, predictions, groups):
+        if self.metadata.get("target_scale") != "native_relative_log2":
+            return predictions.groupby(groups, dropna=False).mean()
+        from .output_scale import native_to_cptt
+        cptt = native_to_cptt(predictions.to_numpy())
+        rows, names = [], []
+        for name, positions in predictions.groupby(groups,dropna=False).indices.items():
+            rows.append(np.log2(cptt[positions].mean(axis=0)));names.append(name)
+        return pd.DataFrame(rows,index=pd.Index(names,name=groups.name),columns=predictions.columns)
+
+    def predict_from_dataframe(self, expression: pd.DataFrame, *, output_space: Optional[str] = None) -> PredictionResult:
         aligned, matched_genes = self._align_dataframe(expression)
         predicted = self._predict_aligned_matrix(aligned)
         summary = self._build_summary(
@@ -299,7 +357,7 @@ class Rna2LipidBundle:
         )
         predicted.index = aligned.index
         summary["output_rows"] = int(predicted.shape[0])
-        return PredictionResult(predictions=predicted, summary=summary)
+        return self._finish_prediction(predicted, summary, output_space)
 
     def predict_from_h5ad(
         self,
@@ -309,6 +367,7 @@ class Rna2LipidBundle:
         gene_symbol_col: Optional[str] = None,
         groupby: Optional[str] = None,
         chunk_size: int = 2048,
+        output_space: Optional[str] = None,
     ) -> PredictionResult:
         h5ad_path = Path(h5ad_path)
         adata = ad.read_h5ad(h5ad_path)
@@ -347,14 +406,14 @@ class Rna2LipidBundle:
 
         if groupby is not None:
             groups = adata.obs[groupby].astype(str).str.strip()
-            prediction_df = prediction_df.groupby(groups, dropna=False).mean()
+            prediction_df = self._mean_prediction_groups(prediction_df, groups)
             prediction_df.index.name = groupby
             summary["groupby"] = groupby
             summary["output_rows"] = int(prediction_df.shape[0])
         else:
             summary["output_rows"] = int(prediction_df.shape[0])
 
-        return PredictionResult(predictions=prediction_df, summary=summary)
+        return self._finish_prediction(prediction_df, summary, output_space)
 
     def predict_from_adata(
         self,
@@ -365,6 +424,8 @@ class Rna2LipidBundle:
         groupby: Optional[str] = None,
         chunk_size: int = 2048,
         input_log_base: Optional[float] = None,
+        input_normalization_target_sum: Optional[float] = None,
+        output_space: Optional[str] = None,
     ) -> PredictionResult:
         obs_names = _clean_labels(adata.obs_names)
         if len(set(obs_names)) != len(obs_names):
@@ -389,6 +450,12 @@ class Rna2LipidBundle:
             if not np.isfinite(input_log_base) or input_log_base <= 0 or np.isclose(input_log_base, 1):
                 raise ValueError("RNA log base must be a finite positive number other than 1.")
             input_scale_factor = float(np.log(input_log_base) / np.log(2))
+        target_sum = self.metadata.get("RNA_normalization_target_sum")
+        total_ratio = 1.0
+        if input_normalization_target_sum is not None:
+            if target_sum is None or not np.isfinite(input_normalization_target_sum) or input_normalization_target_sum <= 0:
+                raise ValueError("A declared RNA normalization total must be finite and positive.")
+            total_ratio = target_sum / input_normalization_target_sum
         # Only row labels need cleaning. Copying AnnData also duplicates all RNA,
         # counts, raw and other modalities before otherwise bounded prediction.
         # Read the caller's matrices without modifying its annotations or values.
@@ -397,7 +464,7 @@ class Rna2LipidBundle:
             matrix = self._read_matrix_chunk(adata, start=start, stop=stop, layer=layer)
             if input_scale_factor != 1.0:
                 matrix = matrix.astype(np.float64) * input_scale_factor
-            aligned = self._align_matrix_chunk(matrix, matched_positions)
+            aligned = self._align_matrix_chunk(matrix, matched_positions, total_ratio=total_ratio)
             predicted = self._predict_aligned_matrix(aligned)
             predicted.index = prediction_index[start:stop]
             predictions.append(predicted)
@@ -415,16 +482,19 @@ class Rna2LipidBundle:
             summary["RNA_input_log_base"] = float(input_log_base)
             summary["RNA_model_log_base"] = 2.0
             summary["RNA_log_base_conversion_factor"] = input_scale_factor
+        if input_normalization_target_sum is not None:
+            summary["source_RNA_normalization_total"] = float(input_normalization_target_sum)
+            summary["model_RNA_normalization_total"] = float(target_sum)
 
         if groupby is not None:
             groups = adata.obs[groupby].astype(str).str.strip().copy()
             groups.index = prediction_index
-            prediction_df = prediction_df.groupby(groups, dropna=False).mean()
+            prediction_df = self._mean_prediction_groups(prediction_df, groups)
             prediction_df.index.name = groupby
             summary["groupby"] = groupby
 
         summary["output_rows"] = int(prediction_df.shape[0])
-        return PredictionResult(predictions=prediction_df, summary=summary)
+        return self._finish_prediction(prediction_df, summary, output_space)
 
     def _align_dataframe(self, expression: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
         if expression.empty:
@@ -434,7 +504,13 @@ class Rna2LipidBundle:
         df.index = _clean_labels(df.index)
         df.columns = _clean_labels(df.columns)
         df = df.T.groupby(level=0).mean().T
-        df = df.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        df = df.apply(pd.to_numeric, errors="coerce")
+        if self.metadata.get("require_complete_RNA_inputs"):
+            self._check_required_inputs(df.columns)
+            if not np.isfinite(df.loc[:, self.input_genes].to_numpy()).all():
+                raise ValueError("Required RNA expression has nonfinite values.")
+        else:
+            df = df.fillna(0.0)
 
         matched_genes = int(df.columns.isin(self.input_genes).sum())
         if matched_genes == 0:
@@ -449,7 +525,15 @@ class Rna2LipidBundle:
             raise KeyError(f"Column {gene_symbol_col!r} was not found in adata.var")
         return _clean_labels(adata.var[gene_symbol_col].tolist())
 
+    def _check_required_inputs(self, gene_labels: Sequence[str]) -> None:
+        if self.metadata.get("require_complete_RNA_inputs"):
+            present = set(gene_labels)
+            missing = [gene for gene in self.input_genes if gene not in present]
+            if missing:
+                raise ValueError(f"{len(missing)} required RNA genes are unresolved: " + ", ".join(missing[:12]))
+
     def _matched_model_positions(self, gene_labels: Sequence[str]) -> List[Tuple[int, List[int]]]:
+        self._check_required_inputs(gene_labels)
         positions_by_gene: Dict[str, List[int]] = defaultdict(list)
         for idx, gene in enumerate(gene_labels):
             if gene:
@@ -480,6 +564,8 @@ class Rna2LipidBundle:
         self,
         matrix,
         matched_positions: Sequence[Tuple[int, Sequence[int]]],
+        *,
+        total_ratio: float = 1.0,
     ) -> np.ndarray:
         n_rows = matrix.shape[0]
         aligned = np.zeros((n_rows, len(self.input_genes)), dtype=float)
@@ -490,6 +576,13 @@ class Rna2LipidBundle:
         columns = [pos for _, positions in matched_positions for pos in positions]
         selected = matrix[:, columns]
         selected = selected.toarray() if sparse.issparse(selected) else np.asarray(selected)
+        if self.metadata.get("require_complete_RNA_inputs") and not np.isfinite(selected).all():
+            raise ValueError("Required RNA expression has nonfinite values.")
+        if total_ratio != 1.0:
+            # Rescale linear RNA before taking log2. Apply to source columns
+            # before combining duplicate symbols.
+            values = np.asarray(selected, dtype=np.float64)
+            selected = np.log1p(np.expm1(values * np.log(2.0)) * total_ratio) / np.log(2.0)
         offset = 0
         for model_idx, source_positions in matched_positions:
             width = len(source_positions)
@@ -804,8 +897,23 @@ class Rna2LipidBundle:
             "architecture": self.architecture,
             "prediction_scale": self.metadata.get("target_scale", "legacy_log2"),
             "release_id": self.metadata.get("release_id", "explicit_bundle_override"),
+            "model_object_class": self.metadata.get("model_object_class", "historical_explicit_override"),
+            "RNA_input_scale": self.metadata.get("RNA_input_scale", "unspecified_historical_input"),
+            "model_version": self.metadata.get("model_version", "historical"),
         }
 
 
 def load_bundle(bundle_path: Path | str = DEFAULT_BUNDLE_PATH) -> Rna2LipidBundle:
     return Rna2LipidBundle.load(bundle_path=bundle_path)
+
+
+class LungSingleCellLipidBundle(Rna2LipidBundle):
+    """CPM-trained lung model with lipid-share output for scALABLE."""
+
+
+class LungBulkEvaluationLipidBundle(Rna2LipidBundle):
+    """CPM-trained lung model, explicitly restricted to internal bulk evaluations."""
+
+
+def load_bulk_evaluation_bundle() -> LungBulkEvaluationLipidBundle:
+    return Rna2LipidBundle.load(BULK_EVALUATION_BUNDLE_PATH)

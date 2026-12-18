@@ -765,10 +765,10 @@ def _rank_genes_scanpy(two_group_adata, groupby, case_label, control_label, meth
 
 def _prepare_scanpy_rank_input(two_group_adata):
     """Ensure matrix is log-transformed before calling Scanpy rank_genes_groups."""
-    from .imputed_scale import uses_imputed_scale, prediction_encoding
+    from .imputed_scale import uses_imputed_scale, prediction_encoding, statistical_view
     if uses_imputed_scale(two_group_adata):
         prediction_encoding(two_group_adata)
-        return two_group_adata
+        return statistical_view(two_group_adata)
     if "log1p" in two_group_adata.uns:
         return two_group_adata
 
@@ -889,6 +889,12 @@ def _imputed_abundance_folds(pop_data, case_mask, ctrl_mask):
     result = pd.DataFrame({"log2fc": folds, "case_mean_log2": lc, "control_mean_log2": ln,
                            "case_mean_linear": case_mean, "control_mean_linear": control_mean,
                            "fold_status": status}, index=pop_data.var_names.astype(str))
+    from .imputed_scale import uses_native_lipid_test_scale
+    if (uses_native_lipid_test_scale(pop_data) or pop_data.uns.get('lipid_output_version') == 'CPTT-202-v1') and scale == 'log2p1':
+        # Expression means follow the delivered positive encoding. The effect
+        # remains log2(mean A_case / mean A_control), not their difference.
+        result['case_mean_expr'] = np.logaddexp2(0., lc)
+        result['control_mean_expr'] = np.logaddexp2(0., ln)
     result.attrs["fold_convention"] = fold_convention(pop_data)
     return result
 
@@ -953,7 +959,7 @@ def _moderated_t_test(adata, covariate_col, case_label, control_label, pop, *, s
     import numpy as np, pandas as pd
     from statsmodels.stats.multitest import multipletests
     from .lipid_scale import full_imputed_bh_mask
-    from .imputed_scale import uses_imputed_scale, prediction_encoding
+    from .imputed_scale import uses_imputed_scale, prediction_encoding, statistical_values
 
     if uses_imputed_scale(adata):
         prediction_encoding(adata)
@@ -988,6 +994,7 @@ def _moderated_t_test(adata, covariate_col, case_label, control_label, pop, *, s
         for start in range(0, len(genes), width):
             block = matrix[:, start:start + width]
             block = block.toarray() if sps.issparse(block) else np.asarray(block)
+            block = statistical_values(block, adata)
             X_case, X_ctrl = block[np.asarray(case_mask)], block[np.asarray(ctrl_mask)]
             means_case.append(X_case.mean(0))
             means_ctrl.append(X_ctrl.mean(0))
@@ -1485,8 +1492,8 @@ def run_de_for_comparisons(adata,
             updated_fc = df["gene"].map(corrected_stats["log2fc"])
             df.loc[updated_fc.notna(), "log2fc"] = updated_fc[updated_fc.notna()]
 
-            case_map = corrected_stats.get("case_mean_log2", corrected_stats.get("case_mean"))
-            ctrl_map = corrected_stats.get("control_mean_log2", corrected_stats.get("control_mean"))
+            case_map = corrected_stats.get("case_mean_expr", corrected_stats.get("case_mean_log2", corrected_stats.get("case_mean")))
+            ctrl_map = corrected_stats.get("control_mean_expr", corrected_stats.get("control_mean_log2", corrected_stats.get("control_mean")))
             df["case_mean_expr"] = df["gene"].map(case_map) if case_map is not None else np.nan
             df["control_mean_expr"] = df["gene"].map(ctrl_map) if ctrl_map is not None else np.nan
             if "fold_status" in corrected_stats:
@@ -5263,6 +5270,13 @@ def main():
 
             pbar.close()
             sys.stdout.flush()
+
+            if adata.uns.get("modality") == "cell_communication":
+                from altanalyze3.components.fastComm.differential_report import write_store
+                metric = "rawp" if args.use_rawp else "adjp"
+                workbook = os.path.join(deg_dir, f"fastComm_{safe_tag}_{metric}_{args.alpha:g}.xlsx")
+                write_store(workbook, de_store, use_rawp=args.use_rawp, alpha=float(args.alpha))
+                print(f"[fastComm] Differential predictions saved to {workbook}")
 
             pop_order = _extract_lineage_order(adata, args.population_col)
             if pop_order:

@@ -6,6 +6,10 @@ AltAnalyze3 is an advanced Python3 workflow for long-read (LR) and short read sp
 
 ![schema](docs/images/AltAnalyze3.png)
 
+## IsoPhylo
+
+[IsoPhylo](altanalyze3/components/bam/isophylo/README.md) reconstructs patient-specific clonal trees from direct RNA variant counts and accepted surrogate calls, with longitudinal clone and cell-state visualizations. Run `python -m altanalyze3.components.bam.isophylo --help` (or `isophylo --help` after installation).
+
 ## Tutorials and Installation
 
 [Read the full documentation](https://altanalyze3.readthedocs.io/en/latest/). AltAnalyze 3 has been tested in python>=3.11 on MacOS and Linux. To install:

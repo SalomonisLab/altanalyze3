@@ -38,7 +38,7 @@ import sys
 import time
 from multiprocessing import Pool
 from pathlib import Path
-from altanalyze3.components.long_read.noncanonical.xchr.common import config_path
+from altanalyze3.components.long_read.noncanonical.xchr.common import config_path, CONFIG
 
 import numpy as np
 import pysam
@@ -55,7 +55,10 @@ OUT = root / (sys.argv[4] if len(sys.argv) > 4 else ('classification' if RESULTS
 refuse_existing(OUT / 'CLASSIFICATION_SUMMARY.json')
 OUT.mkdir(exist_ok=True)
 REF = config_path('reference')
-ISV = config_path('expression_dir')
+# Bulk: each library is ONE pseudo-cell; a bulk manifest has no expression_dir (manifest.py), and the
+# cell-level expression tests that read it are not run (see the candidate loop below).
+BULK = bool(CONFIG.get('bulk'))
+ISV = None if BULK else config_path('expression_dir')
 P_POSITION, Q_EXPRESSION, DONOR_RESTRICTED, PARALOG_ID, PARALOG_LEN, MIN_POS_CELLS = 1e-3, 0.05, 0.9, 0.8, 50, 3
 FLANK_WINDOW, N_PERM, MIN_CLONE_CELLS = 1_000_000, 10000, 2
 samples = {r['library']: r for r in csv.DictReader(open(SAMPLES), delimiter='\t')}
@@ -344,7 +347,9 @@ candidates = [x for x in rows if not x['blacklisted_all'] and not x['paralog_par
               and x['splice_precise'] and x['donor_restricted'] and x['positive_cells'] >= MIN_POS_CELLS
               and x['gene_a'] in genes and x['gene_b'] in genes]
 by_lib = collections.defaultdict(list)
-for x in candidates:
+# Bulk: each library is ONE pseudo-cell, so no library holds joint-negative cells of the same state and
+# expression_cells could only return an empty cell list. The tests are not applicable and are not run.
+for x in ([] if BULK else candidates):
     for lib, bcs in x['_pos_cells'].items():
         by_lib[lib].append((x['_key'], bcs))
 
@@ -509,5 +514,8 @@ summary = dict(run_root=str(root), joints=len(rows), thresholds=dict(genomic_hom
                classes_with_2plus_donors=dict(collections.Counter(x['class'] for x in rows if x['donors'] >= 2)),
                fusion_db_curated_joints=sum(bool(x['fusion_db_curated']) for x in rows),
                seconds=round(time.time() - started, 1))
+if BULK:
+    summary.update(expression_tests='not_applicable_bulk_one_pseudo_cell_per_library',
+                   expression_test_candidates_not_tested=len(candidates))
 (OUT / 'CLASSIFICATION_SUMMARY.json').write_text(json.dumps(summary, indent=1, default=str) + '\n')
 print(json.dumps(summary, indent=1, default=str))

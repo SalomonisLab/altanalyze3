@@ -16,7 +16,7 @@ import pandas as pd
 
 
 def render(inputs, expression, coordinates, altanalyze2, python2, output, groups=None):
-    from ..bam.clonal_inference.integrity import require, sha256
+    from ..bam.isophylo.integrity import require, sha256
     source, out = Path(inputs), Path(output)
     out.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((source / 'mapping_validation.json').read_text())

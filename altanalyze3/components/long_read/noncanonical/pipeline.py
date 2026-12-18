@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from .manifest import (MODALITIES, atomic_json, digest, load_config, receipt,
+from .manifest import (MODALITIES, atomic_json, digest, load_config, receipt, receipt_source_hashes,
                        verify_receipt, verify_source, write_tsv)
 
 HERE = Path(__file__).resolve().parent
@@ -32,18 +32,58 @@ def run_command(command, log, config, cwd=None):
 def module_command(module, *args):
     return [sys.executable, '-m', module, *map(str, args)]
 
+def healthy_groups_arg(config):
+    """config['healthy_groups'] (source groups counted as healthy by oncofusion.combine), comma-joined.
+    Absent: the KINNEX pair young,aged, the value combine.py used before the key existed."""
+    groups = config.get('healthy_groups', ['young', 'aged'])
+    if isinstance(groups, str) or not groups or any(not g or ',' in g for g in groups):
+        raise ValueError('healthy_groups must be a nonempty list of labels without commas')
+    return ','.join(groups)
+
+def bulk_extract_args(config, source_id):
+    """Bulk long-read BAMs carry no cell barcode. As in `blr`, each source becomes one
+    pseudo-cell named by bulk_longread.bulk_barcode and the minimap2 ts tag is read-relative."""
+    if not config.get('bulk'):
+        return []
+    from altanalyze3.components.long_read.bulk_longread import bulk_barcode
+    return ['--bulk-barcode', bulk_barcode(source_id), '--ts-read-relative']
+
 def _complete_or_run(done, config, inputs, call, paths):
     if done.exists():
         return verify_receipt(done, config)
     call()
     return receipt(done, config, inputs, [p for p in paths() if p.is_file()], status='COMPLETE')
 
+FOLDERS = {'standard':'compatibility', 'circrna':'circrna', 'oncofusion':'oncofusion', 'trans-splicing':'trans_splicing'}
+
+
+def source_receipts(config, source, branches):
+    return [Path(config['output'])/FOLDERS[b]/'samples'/source['source_id']/'COMPLETE.json' for b in branches]
+
+
 def extract_source(config, source, standard=True):
     root = Path(config['output'])
     sid = source['source_id']
-    verify_source(source)
-    inputs = {'bam': source['bam_sha256']}
     branches = [x for x in config['modalities'] if standard or x != 'standard']
+    if source.get('transient'):
+        # The BAM exists only while this source is extracted. Its hashes, measured here, go into every
+        # receipt; a rerun after deletion verifies the receipts instead of the removed BAM.
+        done = [p for p in source_receipts(config, source, branches) if p.exists()]
+        if not Path(source['bam']).is_file():
+            if len(done) == len(branches):
+                for path in done:
+                    verify_receipt(path, config)
+                receipt_source_hashes(done)
+                return
+            raise FileNotFoundError(source['bam'])
+        expected = {'bam': digest(source['bam']), 'index': digest(source['index'])}
+        if done and receipt_source_hashes(done) != expected:
+            raise ValueError('BAM differs from the one its earlier receipts recorded: ' + sid)
+        inputs = dict(expected, input_md5=source['input_md5'])
+    else:
+        expected = None
+        verify_source(source)
+        inputs = {'bam': source['bam_sha256']}
     for branch in branches:
         folder = {'standard':'compatibility', 'circrna':'circrna',
                   'oncofusion':'oncofusion', 'trans-splicing':'trans_splicing'}[branch]
@@ -73,6 +113,8 @@ def extract_source(config, source, standard=True):
             cmd = module_command('altanalyze3.components.long_read.noncanonical.oncofusion.scan_bam',
                                  sid, source['bam'], out, Path(config['reference'])/'genes.tsv.gz',
                                  config.get('fusion_panel', HERE/'oncofusion/aml_mds_fusion_genes.txt'))
+        if branch != 'oncofusion':  # the fusion scanner reads no barcode and no ts tag
+            cmd += bulk_extract_args(config, sid)
         run_command(cmd, out/'extract.log', config)
         if branch == 'trans-splicing':
             stats = json.loads(Path(str(prefix)+'.cross_chromosome_stats.json').read_text())
@@ -80,7 +122,7 @@ def extract_source(config, source, standard=True):
         # A successful empty source still has its summary and raw table with a header.
         files = sorted(p for p in out.iterdir() if p.is_file() and p.name != 'COMPLETE.json')
         receipt(done, config, inputs, files, status='COMPLETE', source_id=sid, modality=branch)
-    verify_source(source)
+    verify_source(source, expected)
 
 def prepare_metadata(config):
     root = Path(config['output'])
@@ -100,13 +142,22 @@ def prepare_metadata(config):
 def require_sources(config, branches=None):
     branches = branches or config['modalities']
     folder = {'standard':'compatibility','circrna':'circrna','oncofusion':'oncofusion','trans-splicing':'trans_splicing'}
-    for source in config['sources']:verify_source(source)
+    for source in config['sources']:
+        if not source.get('transient'):verify_source(source)
     for branch in branches:
         for source in config['sources']:
             done=Path(config['output'])/folder[branch]/'samples'/source['source_id']/'COMPLETE.json'
             if not done.exists():
                 raise ValueError(f'Incomplete requested modality: {branch} / {source["source_id"]}')
             verify_receipt(done,config)
+    # A transient source's BAM may be gone. Its receipts must agree on the hashes measured at
+    # extraction, and a BAM or index still on disk must match them.
+    for source in config['sources']:
+        if not source.get('transient'):continue
+        expected=receipt_source_hashes(source_receipts(config,source,branches))
+        present=[Path(source[k]).is_file() for k in ('bam','index')]
+        if all(present):verify_source(source,expected)
+        elif any(present):raise ValueError('Transient source partly removed (BAM or index alone): '+source['source_id'])
 
 def aggregate(config):
     root=Path(config['output']);require_sources(config)
@@ -122,7 +173,7 @@ def aggregate(config):
         out=prepare(config);done=out/'AGGREGATE_COMPLETE.json'
         _complete_or_run(done,config,{},lambda:run_command(module_command(
             'altanalyze3.components.long_read.noncanonical.oncofusion.combine',out,config['reference'],
-            config['genome'],out/'metadata.tsv',config['reference_gff']),out/'aggregate.log',config),
+            config['genome'],out/'metadata.tsv',config['reference_gff'],healthy_groups_arg(config)),out/'aggregate.log',config),
             lambda:list(out.glob('*.tsv'))+[out/'SUMMARY.json'])
     if 'trans-splicing' in config['modalities']:
         out=root/'trans_splicing'
@@ -136,6 +187,8 @@ def aggregate(config):
             'altanalyze3.components.long_read.noncanonical.xchr.classify_joints',out,
             config.get('workers',1),'results','classification',config['patients']),out/'classify.log',config),
             lambda:list((out/'classification').iterdir()))
+    if config.get('ledger_shards'):
+        return  # per-source ledger shards run as their own stage, then ledger-merge
     from .ledger import build_ledger
     build_ledger(config)
 
@@ -181,11 +234,15 @@ def finalize(config):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',required=True)
-    parser.add_argument('--stage',choices=['extract','aggregate','standard','all'],default='all')
-    parser.add_argument('--source',help='One exact manifest source ID (extract stage only)')
+    parser.add_argument('--stage',choices=['extract','aggregate','ledger-source','ledger-merge','standard-compatibility','standard','all'],default='all')
+    parser.add_argument('--source',help='One exact manifest source ID (extract and ledger-source stages)')
     args=parser.parse_args(argv);config=load_config(args.config)
-    if args.source and args.stage!='extract':
-        parser.error('--source is valid only with --stage extract')
+    if args.source and args.stage not in ('extract','ledger-source'):
+        parser.error('--source is valid only with --stage extract or ledger-source')
+    if args.stage in ('ledger-source','ledger-merge') and not config.get('ledger_shards'):
+        parser.error('ledger-source and ledger-merge require ledger_shards: true in the config')
+    if args.stage=='ledger-source' and not args.source:
+        parser.error('--stage ledger-source requires --source')
     sources=config['sources']
     if args.source:
         sources=[s for s in sources if s['source_id']==args.source]
@@ -193,6 +250,18 @@ def main(argv=None):
     if args.stage in ('all','extract'):
         for s in sources:extract_source(config,s)
     if args.stage in ('all','aggregate'):aggregate(config)
+    if config.get('ledger_shards') and args.stage in ('all','ledger-source'):
+        from .ledger import build_ledger_source
+        for s in sources:build_ledger_source(config,s)
+    if config.get('ledger_shards') and args.stage in ('all','ledger-merge'):
+        from .ledger import merge_ledger
+        merge_ledger(config)
+    if args.stage=='standard-compatibility':
+        # The compatibility view reads only the extracted sources; it can run before the ledger.
+        if 'standard' not in config['modalities']:parser.error('standard-compatibility requires the standard modality')
+        require_sources(config,['standard'])
+        from .standard import run_standard
+        run_standard(config,'compatibility')
     if args.stage in ('all','standard') and 'standard' in config['modalities']:
         from .standard import run_standard
         run_standard(config,'compatibility')

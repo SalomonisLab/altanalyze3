@@ -260,7 +260,8 @@ def moderated_inputs(adata, case_mask, control_mask, expression_threshold, min_s
     """Two sequential passes, preserving float32 row reduction order and global filtering."""
     root, rows = root_and_rows(adata)
     positions = np.arange(root.n_obs) if isinstance(rows, slice) else rows
-    dtype = root.X.dtype
+    from .imputed_scale import statistical_values, uses_native_lipid_test_scale
+    dtype = np.float64 if uses_native_lipid_test_scale(adata) else root.X.dtype
     if np.dtype(dtype).kind in 'iu':
         dtype = np.float64
     sums = [np.zeros(root.n_vars, dtype=dtype), np.zeros(root.n_vars, dtype=dtype)]
@@ -270,7 +271,8 @@ def moderated_inputs(adata, case_mask, control_mask, expression_threshold, min_s
     def blocks():
         for start in range(0, len(positions), width):
             block = read_rows(root.X, positions[start:start + width])
-            yield start, block.toarray() if sp.issparse(block) else block
+            block = block.toarray() if sp.issparse(block) else block
+            yield start, statistical_values(block, adata)
     for start, block in blocks():
         for i, mask in enumerate(masks):
             selected = block[mask[start:start + len(block)]]
@@ -301,7 +303,9 @@ def bind_broadcast_profiles(adata):
     adata.X._analysis_profiles = values, codes
     if 'counts' in adata.layers:
         from .imputed_scale import prediction_encoding, inverse_predictions
-        counts = inverse_predictions(values, prediction_encoding(adata)).astype(np.float32)
+        from .imputed_scale import uses_native_lipid_test_scale
+        dtype = np.float64 if uses_native_lipid_test_scale(adata) else np.float32
+        counts = inverse_predictions(values, prediction_encoding(adata)).astype(dtype)
         adata.layers['counts']._analysis_profiles = counts, codes
 
 

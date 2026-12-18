@@ -1132,6 +1132,20 @@ def _trim_to_junction(a, b, junction):
     a['exons'] = a_exons; b['exons'] = b_exons
 
 
+def _restore_if_inverted(segments, untrimmed):
+    """Restore the untrimmed exons and return True when overlap trimming inverted an exon.
+
+    Every joint is computed from the untrimmed alignments, so a middle segment that overlaps both
+    neighbours on the read is trimmed at both ends. When the two overlaps exceed its terminal exon,
+    the exon ends before it starts and the joint positions are not resolvable.
+    """
+    if not any(start > end for s in segments for start, end in s['exons']):
+        return False
+    for segment, exons in zip(segments, untrimmed):
+        segment['exons'] = list(exons)
+    return True
+
+
 def _oriented_sequence(read, read_length):
     seq = read.query_sequence
     if not seq or len(seq) != read_length:
@@ -1359,7 +1373,11 @@ def extract_cross_chromosome_isoforms(bam_path, exon_file, output_prefix, librar
                 status = 'no_registered_boundary_at_cross_chromosome_joint'
             for (a, b), junction in zip(zip(segments[:-1], segments[1:]), junctions):
                 _trim_to_junction(a, b, junction)
-            membership = cross_chromosome_rules.segment_blacklist(segments, blacklist_index) if blacklist_index else None
+            if _restore_if_inverted(segments, untrimmed):
+                stats['segment_inverted_by_overlap_trimming_all_reads'] += 1
+                if status == 'kept':
+                    status = 'segment_inverted_by_overlap_trimming'
+            membership =cross_chromosome_rules.segment_blacklist(segments, blacklist_index) if blacklist_index else None
             if membership:
                 stats['blacklist_membership_all_reads:' + membership[0]] += 1
             if status == 'kept' and membership:

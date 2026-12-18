@@ -598,8 +598,8 @@ interpretation use the configured `SCALABLE_SUMMARY_*` model service; see Chat b
 | `CELLHARMONY_EXPORT_APPROX_PDFS` | `false` | write approximate UMAP comparison PDFs |
 | `CELLHARMONY_H5AD_COMPRESSION` | `lzf` | `lzf`, `gzip` or `none` for every h5ad the pipeline writes |
 | `CELLHARMONY_ASSISTANT_URL` | unset | optional external Chat intent router; built-in routing is used by default |
-| `CELLHARMONY_ENABLE_FASTCNV` | `false` | run fastCNV clone analysis after fastComm |
-| `CELLHARMONY_FASTCNV_EXPORT_PDF` | `true` | write the fastCNV clone PDF |
+| `CELLHARMONY_ENABLE_FASTCNV` | `false` | run rna2cnv clone analysis after fastComm |
+| `CELLHARMONY_FASTCNV_EXPORT_PDF` | `true` | write the rna2cnv clone PDF |
 
 Boolean variables accept `1 true t yes y on` and `0 false f no n off`. Any other value keeps
 the default. Allowed extensions are `.h5` and `.h5ad`. Configure request-size limits
@@ -716,7 +716,7 @@ parameters.
 | 88 | imputation | one call per selected modality, see Modalities | `combined_with_umap_and_markers_<id>.h5ad` and companions |
 | 88 | write h5ad | `combined_with_umap_and_markers.h5ad` with `CELLHARMONY_H5AD_COMPRESSION` | the Explore data source for RNA |
 | 90 | cell communication | fastComm, see below | `fastComm/` |
-| 92 | fastCNV | only when `CELLHARMONY_ENABLE_FASTCNV` is on and species is human or mouse | `fastCNV/fastcnv*` |
+| 92 | rna2cnv | only when `CELLHARMONY_ENABLE_FASTCNV` is on and species is human or mouse | `fastCNV/fastcnv*` |
 | 100 | finish | differential options, modality list, message `Approximate UMAP completed.` | `job.json` |
 
 Alignment scores each cell against every reference centroid by cosine similarity and keeps the

@@ -56,6 +56,18 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--top-n", type=int, help="Keep only the top N scored edges.")
     score.add_argument("--summary-json", type=Path, help="Optional JSON summary path.")
 
+    from .donor_plot import add_options
+    add_options(subparsers.add_parser("plot-donors", help="Plot donor scores and the saved raw P per interaction."))
+
+    network = subparsers.add_parser("plot-network", help="Export a circular differential fastComm network.")
+    network_source = network.add_mutually_exclusive_group(required=True)
+    network_source.add_argument("--scores", type=Path, help="Selected differential ligand–receptor TSV.")
+    network_source.add_argument("--payload", type=Path, help="Saved native fastComm network JSON.")
+    network.add_argument("--output", type=Path, required=True, help="Figure path, such as PDF or SVG.")
+    network.add_argument("--effect-column", default="delta_score", help="Signed effect column for TSV input.")
+    network.add_argument("--case", default="case", help="Name of the comparison group for TSV input.")
+    network.add_argument("--control", default="control", help="Name of the reference group for TSV input.")
+
     registry = subparsers.add_parser("source-registry", help="Print the planned autonomous source registry.")
     registry.add_argument(
         "--path",
@@ -192,6 +204,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.command == "plot-donors":
+        from .donor_plot import render
+        return render(args, "fastComm")
+    if args.command == "plot-network":
+        from .network_plot import write_differential_network
+
+        write_differential_network(args.output, scores=args.scores, payload=args.payload,
+                                   effect_column=args.effect_column, case=args.case, control=args.control)
+        return 0
 
     if args.command == "isoform-overlay":
         from .isoform_overlay import overlay

@@ -34,7 +34,16 @@ SYMBOLS = config_path('gene_symbols')
 HGNC = config_path('hgnc')
 BCR, ABL1 = 'ENSG00000186716', 'ENSG00000097007'
 samples = {r['library']: r for r in csv.DictReader(open(SAMPLES), delimiter='\t')}
-COHORTS = ['young', 'aged', 'MDS', 'AML']
+def cohort_labels(samples):
+    """The four KINNEX cohorts first (their columns stay where they were), then every other cohort label
+    of the samples table in first-seen order. ONT-AML (2026-12-06): the fixed KINNEX list left AML_MDS,
+    K562 and normal_sorted out, so every per-cohort count in REPORT.json read 0."""
+    known = ['young', 'aged', 'MDS', 'AML']
+    present = list(dict.fromkeys(r['cohort'] for r in samples.values()))
+    return known + [c for c in present if c not in known]
+
+
+COHORTS = cohort_labels(samples)
 report = dict(run_root=str(root), started=time.strftime('%Y-%m-%dT%H:%M:%S'))
 
 # ---- per-library extraction stats; the read-level tables are streamed later, one library at a time ----
@@ -73,7 +82,15 @@ with open(BARCODE_CLUSTERS) as h:
         key, cluster = line.rstrip('\n').split('\t')[:2]
         barcode, lib = key.split('.', 1)
         clusters[lib].setdefault(barcode, cluster)
-rc = lambda b: b.split('-')[0].translate(str.maketrans('ACGTN', 'TGCAN'))[::-1] + '-' + b.split('-')[1]
+def rc(b):
+    """Reverse complement of a 10x-style '<sequence>-<suffix>' barcode.
+
+    A bulk pseudo-cell barcode is the library name (bulk_longread.bulk_barcode) and has no '-'
+    suffix, so it has no reverse-complement form: return None, which matches no roster key.
+    """
+    if '-' not in b:
+        return None
+    return b.split('-')[0].translate(str.maketrans('ACGTN', 'TGCAN'))[::-1] + '-' + b.split('-')[1]
 
 # ---- gene symbols, HGNC groups, GENCODE v45 gene types and coding transcripts ----
 symbols = {}
@@ -183,11 +200,11 @@ def dinucleotides(chrom, strand, pos, kind):
     c = fa_name(chrom)
     if c not in names:
         return ''
-    if kind == 'donor':
-        s = fasta.fetch(c, pos, pos + 2) if strand == '+' else fasta.fetch(c, pos - 3, pos - 1).translate(comp)[::-1]
-    else:
-        s = fasta.fetch(c, pos - 3, pos - 1) if strand == '+' else fasta.fetch(c, pos, pos + 2).translate(comp)[::-1]
-    return s.upper()
+    start, end = (pos - 3, pos - 1) if (kind == 'donor') != (strand == '+') else (pos, pos + 2)
+    if start < 0 or end > fasta.get_reference_length(c):
+        return ''  # the two bases run past a contig end: undefined, reported like an unknown contig
+    s = fasta.fetch(c, start, end)
+    return (s if strand == '+' else s.translate(comp)[::-1]).upper()
 
 
 def oriented(chrom, start0, end0, strand):

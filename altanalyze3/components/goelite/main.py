@@ -37,6 +37,9 @@ def _read_gene_list(path: str) -> List[str]:
         return [line.strip() for line in handle if line.strip()]
 
 
+_NAMESPACE_ALIASES = {"bp": "biological_process", "mf": "molecular_function", "cc": "cellular_component"}
+
+
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run GO-Elite enrichment inside AltAnalyze3.")
     ap.add_argument("--obo", help="GO ontology OBO file (optionally gzipped).")
@@ -87,6 +90,11 @@ def main(argv: List[str] | None = None) -> int:
                          "the table holds every term).")
     ap.add_argument("--name", type=str, default=None,
                     help="Comparison name; prepended to output filenames and used as the plot title.")
+    ap.add_argument("--namespaces", type=str, default=None,
+                    help="Test only the GO terms of these namespaces, comma-separated: biological_process (BP), "
+                         "molecular_function (MF), cellular_component (CC). The BH correction and the Elite pruning then "
+                         "cover only those terms. The denominator stays every annotated gene of the resource. "
+                         "Default: all namespaces. Not used with --gene-sets.")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO)
@@ -129,7 +137,24 @@ def main(argv: List[str] | None = None) -> int:
     settings.prioritization.min_overlap = args.min_overlap
     settings.prioritization.delta_z = args.delta_z
 
-    runner = GOEliteRunner(parsed, logger=logger, settings=settings)
+    # --namespaces (user request 2026-12-02): restrict the TESTED terms. `parsed` keeps every annotation, so the
+    # symbol check and the all-annotated-genes denominator below are unchanged.
+    run_data = parsed
+    if args.namespaces:
+        if args.gene_sets:
+            ap.error("--namespaces applies to GO resources, not to --gene-sets.")
+        wanted = [_NAMESPACE_ALIASES.get(x.strip().lower(), x.strip().lower()) for x in args.namespaces.split(",") if x.strip()]
+        index = parsed.tree.namespace_index
+        unknown = [x for x in wanted if x not in index]
+        if not wanted or unknown:
+            ap.error(f"--namespaces: unknown namespace(s) {unknown or args.namespaces!r}; available: {sorted(index)}")
+        keep = set().union(*(index[x] for x in wanted))
+        run_data = ParsedGO(tree=parsed.tree,
+                            term_to_genes={t: g for t, g in parsed.term_to_genes.items() if t in keep})
+        logger.info("Namespaces %s: testing %d of %d annotated terms; the denominator stays all annotated genes.",
+                    ",".join(wanted), len(run_data.term_to_genes), len(parsed.term_to_genes))
+
+    runner = GOEliteRunner(run_data, logger=logger, settings=settings)
 
     query_genes = _read_gene_list(args.query)
     # Map outdated symbols to the annotation's current symbols (GAF synonyms); every decision is written.

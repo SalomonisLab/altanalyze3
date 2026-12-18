@@ -1,6 +1,7 @@
 """Failure-mode tests for reference transfer, rather than assertions mirroring a report."""
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -235,3 +236,136 @@ def test_invalid_partner_gene_is_rejected(tmp_path):
     args = _two_gene_fixture(tmp_path, 'ENSG00000000001')
     with pytest.raises(ValueError, match='Invalid partner_ensg'):
         run_protein_impact(args)
+
+
+def _genomic_fixture(tmp_path, coding_gene, fasta_gene, partner, gff_gene='ENSG00000000001'):
+    import gzip
+    d = tmp_path/'gff'; d.mkdir()
+    with gzip.open(d/'protein_sequences.fasta.gz', 'wt') as f:
+        f.write('>f.source gene_id:'+fasta_gene+'\nMAL\n')
+    with gzip.open(d/'combined.gff.gz', 'wt') as f:
+        for lo, hi in [(10, 14), (30, 36)]:
+            f.write(f'chr1\tt\texon\t{lo}\t{hi}\t.\t+\t.\tgene_id "{gff_gene}"; transcript_id "f.source"\n')
+    coding = tmp_path/'coding_regions.txt'
+    coding.write_text('Gene ID\tTranscript ID\tCDS Genomic Min\tCDS Genomic Max\tProtein Length\tNMD Status\n'
+                      + coding_gene + '\tf.source\t10\t36\t3\tNot-NMD\n')
+    model = dict(gene_symbol='GA', isoform_id='f.source', ensg='ENSG00000000001', protein_sequence='MAL',
+                 cds_sequence='ATGGCTCTG', protein_length='3', nmd_status='Not-NMD', partner_ensg=partner)
+    return d, coding, model
+
+
+def test_multi_gene_model_may_be_listed_under_its_partner_gene(tmp_path):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _genomic_fixture(tmp_path, 'ENSG00000000002', 'ENSG00000000002', 'ENSG00000000002')
+    blocks, audit, _ = native_genomic_models(d, coding, [model])
+    assert blocks['f.source'] == [(10, 14), (30, 36)] and audit[0]['coding_regions_aa'] == '3'
+
+
+@pytest.mark.parametrize('coding_gene,fasta_gene,partner', [
+    ('ENSG00000000003', 'ENSG00000000001', 'ENSG00000000002'),   # coding record under a third gene
+    ('ENSG00000000001', 'ENSG00000000003', 'ENSG00000000002'),   # protein FASTA under a third gene
+    ('ENSG00000000002', 'ENSG00000000001', ''),                  # single-gene model listed under another gene
+])
+def test_gene_outside_the_partner_set_is_still_a_mismatch(tmp_path, coding_gene, fasta_gene, partner):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _genomic_fixture(tmp_path, coding_gene, fasta_gene, partner)
+    with pytest.raises(ValueError, match='gene mismatch|identity/sequence differs'):
+        native_genomic_models(d, coding, [model])
+
+
+def test_multi_gene_model_may_be_registered_in_the_GFF_under_its_partner_gene(tmp_path):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _genomic_fixture(tmp_path, 'ENSG00000000001', 'ENSG00000000001', 'ENSG00000000002', gff_gene='ENSG00000000002')
+    blocks, _, _ = native_genomic_models(d, coding, [model])
+    assert blocks['f.source'] == [(10, 14), (30, 36)]
+
+
+@pytest.mark.parametrize('partner', ['ENSG00000000002', ''])
+def test_GFF_gene_outside_the_partner_set_is_still_a_mismatch(tmp_path, partner):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _genomic_fixture(tmp_path, 'ENSG00000000001', 'ENSG00000000001', partner, gff_gene='ENSG00000000003')
+    with pytest.raises(ValueError, match='gene mismatch'):
+        native_genomic_models(d, coding, [model])
+
+
+def _readthrough_fixture(tmp_path, partner_lo, partner_strand='+'):
+    import gzip
+    d, coding, model = _genomic_fixture(tmp_path, 'ENSG00000000009', 'ENSG00000000001', 'ENSG00000000002', gff_gene='ENSG00000000009')
+    with gzip.open(d/'combined.gff.gz', 'at') as f:
+        f.write('chr1\tt\texon\t5\t15\t.\t+\t.\tgene_id "ENSG00000000001"; transcript_id "own.1"\n')
+        f.write(f'chr1\tt\texon\t{partner_lo}\t{partner_lo + 20}\t.\t{partner_strand}\t.\tgene_id "ENSG00000000002"; transcript_id "partner.1"\n')
+    return d, coding, model
+
+
+def test_readthrough_gene_spanning_own_and_partner_genes_is_accepted_and_recorded(tmp_path):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _readthrough_fixture(tmp_path, 30)
+    blocks, audit, _ = native_genomic_models(d, coding, [model])
+    assert blocks['f.source'] == [(10, 14), (30, 36)] and audit[0]['readthrough_gene'] == 'ENSG00000000009'
+
+
+@pytest.mark.parametrize('partner_lo,partner_strand', [(100, '+'), (30, '-')])
+def test_gene_that_does_not_span_every_partner_is_still_a_mismatch(tmp_path, partner_lo, partner_strand):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _readthrough_fixture(tmp_path, partner_lo, partner_strand)
+    with pytest.raises(ValueError, match='gene mismatch'):
+        native_genomic_models(d, coding, [model])
+
+
+def test_single_gene_model_is_never_given_a_readthrough_alias(tmp_path):
+    from altanalyze3.components.iso2function.protein_impact import native_genomic_models
+    d, coding, model = _readthrough_fixture(tmp_path, 30)
+    model['partner_ensg'] = ''
+    with pytest.raises(ValueError, match='gene mismatch'):
+        native_genomic_models(d, coding, [model])
+
+
+def _anchor(args, values):
+    """Add a pair_anchor column ({isoform_id: value}) to the fixture table and re-pin the roster hash."""
+    src = Path(args.native_models); lines = src.read_text().rstrip('\n').split('\n')
+    out = [lines[0] + '\tpair_anchor'] + [l + '\t' + values.get(l.split('\t')[1], '') for l in lines[1:]]
+    src.write_text('\n'.join(out) + '\n')
+    roster = Path(args.required_roster); r = json.loads(roster.read_text()); r['source_table_sha256'] = sha(src)
+    roster.write_text(json.dumps(r))
+
+
+def test_pair_anchor_makes_the_shorter_model_side_A(tmp_path):
+    import csv
+    from altanalyze3.components.iso2function.protein_impact import run_protein_impact
+    args = _two_gene_fixture(tmp_path, 'ENSG00000000002')
+    _anchor(args, {'a': '1'})
+    assert run_protein_impact(args) == 0
+    pair = list(csv.DictReader((tmp_path/'out'/'pair_summary.tsv').open(), delimiter='\t'))[0]
+    assert (pair['isoform_A'], pair['isoform_B']) == ('a', 'f.source') and pair['builtin_gained_in_B'] == '1'
+
+
+def test_empty_pair_anchor_column_keeps_longest_protein_A(tmp_path):
+    import csv
+    from altanalyze3.components.iso2function.protein_impact import run_protein_impact
+    args = _two_gene_fixture(tmp_path, 'ENSG00000000002')
+    _anchor(args, {})
+    assert run_protein_impact(args) == 0
+    pair = list(csv.DictReader((tmp_path/'out'/'pair_summary.tsv').open(), delimiter='\t'))[0]
+    assert (pair['isoform_A'], pair['isoform_B']) == ('f.source', 'a')
+
+
+@pytest.mark.parametrize('values,message', [({'a': '1', 'f.source': '1'}, 'More than one pair_anchor'),
+                                            ({'a': 'yes'}, 'pair_anchor must be 1 or empty')])
+def test_invalid_pair_anchor_is_rejected(tmp_path, values, message):
+    from altanalyze3.components.iso2function.protein_impact import run_protein_impact
+    args = _two_gene_fixture(tmp_path, 'ENSG00000000002')
+    _anchor(args, values)
+    with pytest.raises(ValueError, match=message):
+        run_protein_impact(args)
+
+
+def test_selenocysteine_reference_is_aligned_with_its_indices_intact():
+    from altanalyze3.components.iso2function.protein_impact import alignable
+    ref = 'MKLVSGUAQRWEDT'
+    assert alignable(ref) == 'MKLVSGXAQRWEDT' and len(alignable(ref)) == len(ref)
+    assert alignable('MKLVSGCAQ') == 'MKLVSGCAQ'
+    feature = dict(reference_sequence=ref, start='8', end='12')
+    p = project_instance(feature, 'MKLVSG')
+    assert p['sequence_present'] is False
+    q = project_instance(dict(reference_sequence=ref, start='1', end='4'), 'MKLVSG')
+    assert q['sequence_present'] is True and q['status'] == 'intact_sequence'

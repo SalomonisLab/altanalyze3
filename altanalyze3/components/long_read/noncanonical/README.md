@@ -28,6 +28,8 @@ The oncofusion branch also requires `samtools` on `PATH`, with its executable SH
 
 `standard_parameters` explicitly records `collapse_method`, `min_total`, `protect_intronic_evidence`, `protect_novel_junctions`, `analyses`, `method`, and `conditions`. The deployed profile uses native WTA, reviewed intronic/novel-junction protection, and the native Python `limma` implementation. Test subsets must declare their source roster and test contrasts independently. This manifest does not infer donor identities or authorize new cohort decisions.
 
+Optional `trans_splicing_min_total` (positive integer, default 3) sets the reads a cross-chromosome catalog isoform needs in `xchr_catalog.py`; omitting it keeps the validated stage-3/4 profile. `STAGE3_COMPLETE.json` and `CATALOG_SOURCE_STATUS.json` record the value used. Bulk long-read manifests set `"bulk": true`: each source is one pseudo-cell named by `bulk_longread.bulk_barcode`, and the cell-level expression tests of the trans-splicing classifier do not run.
+
 The validated oncofusion profile remains the 68-gene AML/MDS panel and FLT3 exon 14–15 scan. It is not a genome-wide pan-cancer PTD/ITD detector. `mappy==2.30` is a core dependency; the separately scoped exact-sequence utilities require the `noncanonical-sequence` extra and their own admitted inputs.
 
 ## Outputs and count semantics
